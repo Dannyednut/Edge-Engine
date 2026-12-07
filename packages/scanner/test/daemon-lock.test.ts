@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 // Repo root derived from this file's location (<root>/packages/scanner/test/) —
 // never hardcoded, so the suite works locally and on CI checkout paths.
-const ROOT = resolve(fileURLToPath(import.meta.url), '../../..');
+const ROOT = resolve(fileURLToPath(import.meta.url), '../../../..');
 const LAUNCHER = join(ROOT, 'scripts-explore/launch-all-daemons.sh');
 const SUPERVISOR = join(ROOT, 'scripts-explore/daemon-supervisor.sh');
 const DAEMONCTL = join(ROOT, 'scripts-explore/daemonctl.sh');
