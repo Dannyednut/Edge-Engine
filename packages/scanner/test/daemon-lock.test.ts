@@ -11,9 +11,12 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = '/home/z/my-project/edge-engine';
+// Repo root derived from this file's location (<root>/packages/scanner/test/) —
+// never hardcoded, so the suite works locally and on CI checkout paths.
+const ROOT = resolve(fileURLToPath(import.meta.url), '../../..');
 const LAUNCHER = join(ROOT, 'scripts-explore/launch-all-daemons.sh');
 const SUPERVISOR = join(ROOT, 'scripts-explore/daemon-supervisor.sh');
 const DAEMONCTL = join(ROOT, 'scripts-explore/daemonctl.sh');
