@@ -1,0 +1,19 @@
+# Edge-Engine managed daemon fleet — single source of truth.
+# Format: name:script:arg   (relative to repo root; arg may be empty)
+# Consumed by launch-all-daemons.sh and daemon-supervisor.sh.
+# EM-OPS-002-R1 §3: khype-cadence-sampler is EI-S008 (Principal
+# instruction) and must not be started or restarted by this fleet; it is
+# listed commented-out so the exclusion is visible, not silent.
+telegram-listener:packages/alerts/src/listener.ts:
+command-handler:packages/scanner/src/runners/command-handler.ts:--loop
+realtime-opp-alerts:scripts-explore/realtime-opp-alerts.mts:
+opp-db:scripts-explore/opp-db.mts:--loop
+hl-funding-alerts:scripts-explore/hl-funding-alerts.mts:
+paper-trader:scripts-explore/paper-trader.mts:
+risk-dashboard:scripts-explore/risk-dashboard-v2.mts:
+wallet-funding-alert:scripts-explore/wallet-funding-alert.mts:
+realtime-spread-monitor:scripts-explore/realtime-spread-monitor.mts:
+khype-timeseries:packages/scanner/src/runners/khype-timeseries.ts:
+# EI-S008 — excluded from fresh-start and supervisor recovery (do not restart/modify):
+# khype-cadence-sampler:packages/scanner/src/runners/khype-cadence-sampler.ts:
+limusd-monitor:packages/scanner/src/runners/limusd-monitor.ts:

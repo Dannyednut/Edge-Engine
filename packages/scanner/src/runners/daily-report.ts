@@ -7,7 +7,7 @@
  *
  * Sections:
  *   1. Executive Summary (top opportunities, total potential profit)
- *   2. Active Strategies (18 strategies status + latest scan results)
+ *   2. Active Strategies (subset table of the 30 wired strategies + latest scan results)
  *   3. Top 10 Opportunities (ranked by annual $ profit)
  *   4. Discovery Updates (new findings this session)
  *   5. Infrastructure Status (process health, build status)
@@ -63,7 +63,7 @@ async function main() {
   lines.push(`# Edge-Engine Daily Report — ${date}`);
   lines.push('');
   lines.push(`> Generated: ${new Date().toISOString()}`);
-  lines.push(`> Status: 18 strategies running in parallel`);
+  lines.push(`> Status: 30 strategies wired in all-runner (32 classes); hl_lst_arb SUPPRESSED (EM-STRAT-016-WO-01, PR #19). Count reconciled by EM-OPS-002-R1 §8.`);
   lines.push('');
 
   // ── Executive Summary ──
@@ -91,7 +91,7 @@ async function main() {
   }
 
   // ── Active Strategies ──
-  lines.push('## Active Strategies (18)');
+  lines.push('## Active Strategies (18 of 30 wired in all-runner — table is a subset; kHYPE suppressed)');
   lines.push('');
   lines.push('| # | Strategy | ID | Status |');
   lines.push('|---|----------|----|--------|');

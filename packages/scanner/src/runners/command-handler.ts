@@ -218,23 +218,20 @@ async function handlePaper(): Promise<string> {
     } catch {
       return 'Paper trader not yet initialized. Run paper-trader.mts to start.';
     }
-    const winRate = state.totalTrades > 0 ? (state.winningTrades / state.totalTrades * 100).toFixed(1) : '0.0';
-    const roi = state.startingCapital > 0 ? (state.realizedPnl / state.startingCapital * 100).toFixed(2) : '0.00';
+    // EM-OPS-002-R1 §7: paper ROI/win-rate claims are removed from
+    // operational surfaces — the simulator's accounting is not
+    // independently supportable (docs/pnl-db-semantics-audit.md).
+    // Only operational facts (trade counts, fees, recency) are reported.
     return [
       '═══ Paper Trading Status ═══',
-      `Starting capital: $${state.startingCapital.toLocaleString()}`,
-      `Current capital: $${state.currentCapital.toFixed(2)}`,
-      `Realized P&L: $${state.realizedPnl.toFixed(2)}`,
-      `ROI: ${roi}%`,
-      '',
-      `Total trades: ${state.totalTrades}`,
+      `Simulated trades: ${state.totalTrades}`,
       `Winning: ${state.winningTrades} | Losing: ${state.losingTrades}`,
-      `Win rate: ${winRate}%`,
       `Total fees: $${state.totalFees.toFixed(2)}`,
       '',
-      `Open positions: ${state.openPositions.length}`,
-      `Closed positions: ${state.closedPositions.length}`,
+      'Open positions: ' + state.openPositions.length,
+      'Closed positions: ' + state.closedPositions.length,
       '',
+      'Note: ROI/win-rate WITHDRAWN from operational surfaces — paper accounting is not independently supportable; no profitability claim is made (docs/pnl-db-semantics-audit.md).',
       `Last update: ${new Date(state.lastUpdate).toISOString()}`,
     ].join('\n');
   } catch (e: any) {
@@ -271,18 +268,14 @@ async function handleReport(): Promise<string> {
       lines.push('');
     } catch {}
 
-    // 2. Paper trading P&L
+    // 2. Paper trading — operational facts only (EM-OPS-002-R1 §7)
     try {
       const paperPath = '/home/z/my-project/download/paper-trading-state.json';
       if (existsSync(paperPath)) {
         const state = JSON.parse(readFileSync(paperPath, 'utf8'));
-        const winRate = state.totalTrades > 0 ? (state.winningTrades / state.totalTrades * 100).toFixed(1) : '0';
-        const roi = (state.realizedPnl / state.startingCapital * 100).toFixed(2);
         lines.push('── Paper Trading ──');
-        lines.push(`Capital: $${state.currentCapital.toFixed(0)}/$${state.startingCapital.toLocaleString()}`);
-        lines.push(`P&L: $${state.realizedPnl.toFixed(2)} (${roi}% ROI)`);
-        lines.push(`Trades: ${state.totalTrades} (${winRate}% win)`);
-        lines.push(`Fees: $${state.totalFees.toFixed(2)}`);
+        lines.push(`Simulated trades: ${state.totalTrades} | Fees: $${state.totalFees.toFixed(2)}`);
+        lines.push('ROI/win-rate: WITHDRAWN — accounting not independently supportable; no profitability claim');
         lines.push('');
       }
     } catch {}

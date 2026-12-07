@@ -53,15 +53,14 @@ async function main() {
   console.log(`  ${new Date().toISOString()}`);
   console.log('==================================================\n');
 
-  // 1. Paper Trader
+  // 1. Paper Trader — operational facts only (EM-OPS-002-R1 §7:
+  //    ROI/win-rate/P&L claims removed; accounting not independently
+  //    supportable — docs/pnl-db-semantics-audit.md)
   console.log('── 1. PAPER TRADER ──');
   if (existsSync(PAPER_STATE)) {
     const state = JSON.parse(readFileSync(PAPER_STATE, 'utf8'));
-    const roi = ((state.currentCapital - 100000) / 100000 * 100).toFixed(2);
-    console.log(`  Capital: ${fmtUsd(state.currentCapital)} (started $100k)`);
-    console.log(`  Realized P&L: +${fmtUsd(state.realizedPnl)} (+${roi}%)`);
-    console.log(`  Trades: ${state.totalTrades} | Wins: ${state.winningTrades} | Losses: ${state.losingTrades}`);
-    console.log(`  Win rate: ${state.totalTrades > 0 ? (state.winningTrades / state.totalTrades * 100).toFixed(1) : 0}%`);
+    console.log(`  Simulated trades: ${state.totalTrades} | Wins: ${state.winningTrades} | Losses: ${state.losingTrades}`);
+    console.log('  ROI/win-rate: WITHDRAWN from operational surfaces — no profitability claim');
   } else {
     console.log('  (no state file)');
   }

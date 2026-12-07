@@ -1,100 +1,63 @@
-#!/bin/bash
-# Launch all background daemons with PID-file-based duplicate prevention.
+#!/usr/bin/env bash
+# Launch the managed daemon fleet — idempotent, duplicate-safe.
+# (EM-OPS-002-R1 §3, EI-013. Rewritten on lib/daemon-lock.sh.)
+#
 # Usage: bash scripts-explore/launch-all-daemons.sh
 #
-# Duplicate prevention:
-#   Each daemon writes a PID file to run/<name>.pid. Before starting,
-#   the launcher checks if a running process owns that PID file. If so,
-#   the daemon is already running and is skipped.
+# Guarantees:
+#   - Repeated or concurrent invocation never creates duplicate instances:
+#     each name's inspect-and-spawn window is serialized by flock on
+#     run/<name>.lock, and workers self-refuse if a verified worker exists.
+#   - Stale PID records (dead or recycled PID) are cleared before start.
+#   - Fleet = scripts-explore/daemons.list (single source of truth).
+#   - Stop is targeted per service via daemonctl.sh; never pkill patterns.
 #
-# Stale lock recovery:
-#   If the PID file exists but no process with that PID is running,
-#   the lock is considered stale and is removed before starting.
+# Testability: EDGE_DAEMON_LIST overrides the fleet path; EDGE_RUN_DIR
+# relocates pid/lock/meta (used by packages/scanner/test/daemon-lock.test.ts).
 
-cd "$(dirname "$0")/.."  # edge-engine root
+set -u
+_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
+# shellcheck source=lib/daemon-lock.sh
+source "$_LIB_DIR/daemon-lock.sh"
 
-# Verify edge-engine/.env has all required keys
-ENV_LINES=$(wc -l < /home/z/my-project/edge-engine/.env)
-if [ "$ENV_LINES" -lt 30 ]; then
-  echo "CRITICAL: edge-engine/.env has only $ENV_LINES lines — may be corrupted!"
-  exit 1
-fi
-echo "OK: edge-engine/.env verified ($ENV_LINES lines)"
+FLEET="${EDGE_DAEMON_LIST:-$EDGE_ENGINE_ROOT/scripts-explore/daemons.list}"
 
-mkdir -p logs run
+cd "$EDGE_ENGINE_ROOT"
+mkdir -p "$EDGE_RUN_DIR" logs
 
-# Check if a daemon is already running via PID file
-# Returns 0 (running) or 1 (not running/stale)
-is_running() {
-  local NAME=$1
-  local PID_FILE="run/${NAME}.pid"
+started=0
+skipped=0
+while IFS= read -r entry || [ -n "$entry" ]; do
+  case "$entry" in ''|'#'*) continue ;; esac
+  name="${entry%%:*}"
+  rest="${entry#*:}"
+  script="${rest%%:*}"
+  arg="${rest#*:}"
+  [ "$arg" = "$rest" ] && arg=""
 
-  if [ ! -f "$PID_FILE" ]; then
-    return 1  # no PID file → not running
-  fi
-
-  local PID=$(cat "$PID_FILE" 2>/dev/null)
-  if [ -z "$PID" ]; then
-    return 1  # empty PID file → stale
-  fi
-
-  # Check if the process is still running
-  if kill -0 "$PID" 2>/dev/null; then
-    # Verify it's actually a tsx process for this script (not a reused PID)
-    local CMDLINE=$(ps -p "$PID" -o args= 2>/dev/null)
-    if echo "$CMDLINE" | grep -q "tsx"; then
-      return 0  # running
+  if daemon_alive "$name"; then
+    pid="$(daemon_recorded_pid "$name" 2>/dev/null || echo '?')"
+    echo "SKIP: $name already running (pid $pid)"
+    skipped=$((skipped + 1))
+  elif daemon_acquire_lock "$name"; then
+    daemon_clear_stale "$name"
+    daemon_release_lock
+    if daemon_ensure_running "$name" "$script" ${arg:+"$arg"}; then
+      pid="$(daemon_recorded_pid "$name" 2>/dev/null || echo '?')"
+      echo "Started daemon: $name (pid $pid)"
+      started=$((started + 1))
+    else
+      echo "ERROR: $name worker did not claim ownership in time"
     fi
+  else
+    echo "SKIP: $name lock busy (another launcher or the owning worker holds it)"
+    skipped=$((skipped + 1))
   fi
-
-  # Stale PID file — remove it
-  rm -f "$PID_FILE"
-  return 1
-}
-
-start_daemon() {
-  local NAME=$1
-  local SCRIPT=$2
-  local ARG=$3
-
-  # Check if already running
-  if is_running "$NAME"; then
-    echo "SKIP: $NAME already running (PID $(cat run/${NAME}.pid 2>/dev/null))"
-    return 0
-  fi
-
-  # Start the daemon with a wrapper that writes its own PID
-  ( setsid bash -c "
-    cd /home/z/my-project/edge-engine
-    echo \$\$ > run/${NAME}.pid
-    exec >> logs/${NAME}.log 2>&1
-    echo \"[\$(date -Iseconds)] daemon ${NAME} starting, pid=\$\$\"
-    while true; do
-      ./node_modules/.bin/tsx ${SCRIPT} ${ARG}
-      EXIT=\$?
-      echo \"[\$(date -Iseconds)] ${NAME} exited with \$EXIT — restarting in 5s\"
-      sleep 5
-    done
-  " </dev/null >/dev/null 2>&1 & )
-  echo "Started daemon: $NAME"
-}
-
-start_daemon telegram-listener packages/alerts/src/listener.ts
-start_daemon command-handler packages/scanner/src/runners/command-handler.ts --loop
-start_daemon realtime-opp-alerts scripts-explore/realtime-opp-alerts.mts
-start_daemon opp-db scripts-explore/opp-db.mts --loop
-start_daemon hl-funding-alerts scripts-explore/hl-funding-alerts.mts
-start_daemon paper-trader scripts-explore/paper-trader.mts
-start_daemon risk-dashboard scripts-explore/risk-dashboard-v2.mts
-start_daemon wallet-funding-alert scripts-explore/wallet-funding-alert.mts
-start_daemon realtime-spread-monitor scripts-explore/realtime-spread-monitor.mts
-start_daemon khype-timeseries packages/scanner/src/runners/khype-timeseries.ts
-start_daemon khype-cadence-sampler packages/scanner/src/runners/khype-cadence-sampler.ts
-start_daemon limusd-monitor packages/scanner/src/runners/limusd-monitor.ts
+done < "$FLEET"
 
 echo ""
-echo "All 12 daemons processed. Check logs/ for output."
-echo "Stop all: pkill -f 'tsx'; rm -f run/*.pid"
-echo ""
-echo "NOTE: daemon-supervisor.sh should be started separately to auto-restart"
-echo "  any daemon that crashes. It is NOT started by this script."
+echo "Fleet processed from daemons.list: started=$started skipped=$skipped"
+echo "Status:      bash scripts-explore/daemonctl.sh status"
+echo "Stop one:    bash scripts-explore/daemonctl.sh stop <name>"
+echo "Stop all:    bash scripts-explore/daemonctl.sh stop-all"
+echo "Supervisor:  bash scripts-explore/daemon-supervisor.sh (start separately; single-instance)"
