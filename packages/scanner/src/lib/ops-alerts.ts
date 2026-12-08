@@ -75,11 +75,27 @@ export function evaluateServiceHealth(
   maxAgeMinutes = 30,
 ): HealthFinding[] {
   const findings: HealthFinding[] = [];
-  if (service.consecutiveFailures > 0 && service.lastError) {
+  // Dimension-aware cycle-failure finding (EM-OPS-002-R3 §3): when the runner
+  // records WORK cycles, those are the real heartbeat and take precedence;
+  // process-exit cycles remain the fallback for CLI/one-shot services. The
+  // detail always names which dimension fired, so a work heartbeat is never
+  // confused with a process exit.
+  const w = service.workCycles;
+  const hasWorkCycles = (w?.successCount ?? 0) + (w?.failureCount ?? 0) > 0;
+  const workConsecutive = hasWorkCycles ? (w!.consecutiveFailures ?? 0) : 0;
+  if (hasWorkCycles && workConsecutive > 0) {
     const event: OpsEvent = {
       kind: 'cycle-failure',
       serviceId: service.serviceId,
-      detail: `${service.consecutiveFailures} consecutive failed cycle(s); last error: ${service.lastError}`,
+      detail: `work cycle: ${workConsecutive} consecutive failed scan(s); last error: ${w!.lastError ?? 'unknown'}`,
+      consecutiveFailures: workConsecutive,
+    };
+    findings.push({ event, severity: severityForEvent(event) });
+  } else if (!hasWorkCycles && service.consecutiveFailures > 0 && service.lastError) {
+    const event: OpsEvent = {
+      kind: 'cycle-failure',
+      serviceId: service.serviceId,
+      detail: `process exit: ${service.consecutiveFailures} consecutive failed cycle(s); last error: ${service.lastError}`,
       consecutiveFailures: service.consecutiveFailures,
     };
     findings.push({ event, severity: severityForEvent(event) });
@@ -97,15 +113,17 @@ export function evaluateServiceHealth(
       findings.push({ event, severity: severityForEvent(event) });
     }
   }
-  // Inferred data-source degradation: cycle failures (wired from the real
-  // daemon loop) imply declared-but-unrecorded sources are degraded.
-  if (service.consecutiveFailures > 0 && declaredDataSources.length > 0) {
+  // Inferred data-source degradation: failures at the effective cycle
+  // dimension (work cycles when instrumented, else process exit) imply
+  // declared-but-unrecorded sources are degraded.
+  const effectiveConsecutiveFailures = hasWorkCycles ? workConsecutive : service.consecutiveFailures;
+  if (effectiveConsecutiveFailures > 0 && declaredDataSources.length > 0) {
     const unrecorded = declaredDataSources.filter((d) => !service.dataSources[d]);
     if (unrecorded.length > 0) {
       const event: OpsEvent = {
         kind: 'data-source-degraded',
         serviceId: service.serviceId,
-        detail: `${unrecorded.length} declared source(s) [${unrecorded.join(', ')}] inferred degraded from ${service.consecutiveFailures} consecutive cycle failure(s) (no direct freshness record)`,
+        detail: `${unrecorded.length} declared source(s) [${unrecorded.join(', ')}] inferred degraded from ${effectiveConsecutiveFailures} consecutive failure(s) (no direct freshness record)`,
       };
       findings.push({ event, severity: severityForEvent(event) });
     }

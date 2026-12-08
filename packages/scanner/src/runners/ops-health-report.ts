@@ -1,18 +1,23 @@
 /**
  * ops-health-report.ts — one-shot operational health snapshot CLI.
- * (EM-OPS-002-R1 §5.)
+ * (EM-OPS-002-R1 §5; R2 §3 + R3 §2/§3.)
  *
- * Loads data/ops-health.json (if present), ingests daemon-worker restart
- * files from run/*.restarts, evaluates the §5 rules and prints a health
- * digest that contains ONLY operational state — no strategy profitability,
+ * Loads data/ops-health.json (if present), IDEMPOTENTLY ingests
+ * daemon-worker records from run/*.restarts and run/*.cycles (persisted
+ * line cursors — re-running never re-counts historical records), evaluates
+ * the §5 rules across three separated dimensions — process lifecycle, work
+ * cycles (runner-recorded), data sources (direct or inferred) — and prints
+ * a digest that contains ONLY operational state. No strategy profitability,
  * no paper-trading ROI (see docs/pnl-db-semantics-audit.md for why).
+ * Uninstrumented dimensions are marked UNINSTRUMENTED, never shown healthy.
  *
  * Flags:
- *   --state PATH   ops-health state file (default data/ops-health.json)
- *   --notify       send warning/critical findings via TelegramAlerter
- *                  using TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID. Default is
- *                  OFF; tests use a capturing mock, never live sends.
- *   --json         print the machine-readable snapshot + findings
+ *   --state PATH    ops-health state file (default data/ops-health.json)
+ *   --run-dir PATH  worker record directory (default run/)
+ *   --notify        send warning/critical findings via TelegramAlerter
+ *                   using TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID. Default is
+ *                   OFF; tests use a capturing mock, never live sends.
+ *   --json          print the machine-readable snapshot + findings
  */
 import { OpsHealthStore, crashLoopStatus, sourceFreshness, type ServiceHealth } from '../lib/ops-health.js';
 import { evaluateHealthState, buildOpsAlert } from '../lib/ops-alerts.js';
@@ -69,19 +74,42 @@ function renderService(s: ServiceHealth, nowMs: number): string[] {
   const entry = getManifestEntry(s.serviceId);
   const cls = entry?.serviceClass ?? 'unclassified';
   lines.push(`${s.serviceId}  [${cls}]`);
-  lines.push(`  last success        : ${s.lastSuccessTs ?? 'never'}`);
-  lines.push(`  last failure        : ${s.lastFailureTs ?? 'none'}${s.lastError ? ` — ${s.lastError}` : ''}`);
-  lines.push(`  failures / total    : ${s.failureCount} / ${s.failureCount + s.successCount} (consecutive ${s.consecutiveFailures})`);
+  // Dimension 1 — process lifecycle (worker child exit + restarts).
+  lines.push('  process lifecycle (worker child exit / restarts):');
+  lines.push(`    last success        : ${s.lastSuccessTs ?? 'never'}`);
+  lines.push(`    last failure        : ${s.lastFailureTs ?? 'none'}${s.lastError ? ` — ${s.lastError}` : ''}`);
+  lines.push(`    failures / total    : ${s.failureCount} / ${s.failureCount + s.successCount} (consecutive ${s.consecutiveFailures})`);
   const cl = crashLoopStatus(s, 10, 3, nowMs);
-  lines.push(`  restarts            : ${s.restarts.length} recorded; in last 10min: ${cl.restartsInWindow}${cl.crashLoop ? ' — CRASH LOOP' : ''}`);
-  lines.push(`  unexpected termination: ${s.unexpectedTermination.detected ? `YES (${s.unexpectedTermination.note ?? 'no detail'})` : 'none'}`);
-  const sources = Object.entries(s.dataSources);
-  if (sources.length === 0) {
-    lines.push('  data sources        : (none recorded)');
+  lines.push(`    restarts            : ${s.restarts.length} recorded; in last 10min: ${cl.restartsInWindow}${cl.crashLoop ? ' — CRASH LOOP' : ''}`);
+  lines.push(`    unexpected termination: ${s.unexpectedTermination.detected ? `YES (${s.unexpectedTermination.note ?? 'no detail'})` : 'none'}`);
+  // Dimension 2 — work cycles (runner-recorded scan/collect boundary, R3 §3).
+  // A long-running process with healthy process counters and no work-cycle
+  // records is NOT healthy evidence — it is uninstrumented.
+  const w = s.workCycles;
+  const wcTotal = (w?.successCount ?? 0) + (w?.failureCount ?? 0);
+  if (wcTotal === 0) {
+    lines.push('  work cycles (scan/collect boundary): UNINSTRUMENTED — no runner records; process exit is the only evidence');
   } else {
+    lines.push('  work cycles (scan/collect boundary):');
+    lines.push(`    last success        : ${w!.lastSuccessTs ?? 'never'}`);
+    lines.push(`    last failure        : ${w!.lastFailureTs ?? 'none'}${w!.lastError ? ` — ${w!.lastError}` : ''}`);
+    lines.push(`    failures / total    : ${w!.failureCount} / ${wcTotal} (consecutive ${w!.consecutiveFailures})`);
+  }
+  // Dimension 3 — data sources: direct records only. Declared-but-unrecorded
+  // sources are marked uninstrumented, never presented as healthy.
+  const declared = entry?.dataSources ?? [];
+  const sources = Object.entries(s.dataSources);
+  const unrecordedDeclared = declared.filter((d) => !s.dataSources[d]);
+  if (sources.length === 0 && unrecordedDeclared.length === 0) {
+    lines.push('  data sources        : (none declared, none recorded)');
+  } else {
+    lines.push('  data sources (direct records):');
     for (const [id, ds] of sources) {
       const f = sourceFreshness(s, id, 30, nowMs);
-      lines.push(`  source ${id.padEnd(18)}: ${f}${ds.consecutiveFailures > 0 ? ` (${ds.consecutiveFailures} consecutive failures)` : ''} last-ok ${ds.lastOkTs ?? 'never'}`);
+      lines.push(`    source ${id.padEnd(18)}: ${f}${ds.consecutiveFailures > 0 ? ` (${ds.consecutiveFailures} consecutive failures)` : ''} last-ok ${ds.lastOkTs ?? 'never'}`);
+    }
+    if (unrecordedDeclared.length > 0) {
+      lines.push(`    UNINSTRUMENTED (declared, no direct record; only inferred from cycle failures): ${unrecordedDeclared.join(', ')}`);
     }
   }
   return lines;

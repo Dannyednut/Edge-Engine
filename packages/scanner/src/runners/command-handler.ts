@@ -20,6 +20,10 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+// EM-OPS-002-R3 §3: work-cycle health at the genuine repeated boundary (one
+// poll pass). Observability-only, best-effort. A failed pass is recorded,
+// then rethrown — the existing crash-and-restart behavior is unchanged.
+import { recordWorkCycle } from '../lib/ops-health-cycle.js';
 import { TelegramAlerter } from '@edge/alerts';
 import { HlLstArbScanner, UNSTAKE_FEE_SUPPRESSED } from '../strategies/hl-lst-arb-scanner.js';
 import { EulerLendingArbScanner } from '../strategies/euler-lending-arb-scanner.js';
@@ -66,22 +70,27 @@ async function main() {
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const unprocessed = readInbox();
-    if (unprocessed.length === 0) {
-      if (!loop) break;
-      await new Promise(r => setTimeout(r, 5000));  // poll every 5s
-      continue;
-    }
-
-    for (const entry of unprocessed) {
-      console.log(`[command-handler] processing: ${entry.text} (from ${entry.from})`);
-      const response = await handleCommand(entry.text);
-      if (response) {
-        await alerter.send(response).catch(e => console.error('Send failed:', e.message));
+    // Work-cycle health (EM-OPS-002-R3 §3): one poll pass = one work cycle.
+    // The pass boundary is recorded whether the inbox was empty or commands
+    // were processed; a thrown pass is recorded as failed and rethrown so
+    // the existing crash/restart semantics are untouched.
+    try {
+      const unprocessed = readInbox();
+      for (const entry of unprocessed) {
+        console.log(`[command-handler] processing: ${entry.text} (from ${entry.from})`);
+        const response = await handleCommand(entry.text);
+        if (response) {
+          await alerter.send(response).catch(e => console.error('Send failed:', e.message));
+        }
       }
+      recordWorkCycle('command-handler', { ok: true });
+    } catch (err) {
+      recordWorkCycle('command-handler', { ok: false, error: err instanceof Error ? err.message : String(err) });
+      throw err;
     }
 
     if (!loop) break;
+    await new Promise(r => setTimeout(r, 5000));  // poll every 5s
   }
 }
 

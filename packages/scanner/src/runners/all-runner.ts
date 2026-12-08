@@ -11,6 +11,12 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
+// EM-OPS-002-R3 §3: work-cycle health at the genuine repeated boundary (one
+// tick = one full scan pass over all sub-scanners). Observability-only,
+// best-effort, never breaks a scan. Per-source data freshness is NOT
+// recorded for the 29 independent sub-scanner APIs; that dimension stays
+// uninstrumented for this service and is reported as such.
+import { recordWorkCycle } from '../lib/ops-health-cycle.js';
 import { loadConfig } from '@edge/config';
 import { TelegramAlerter } from '@edge/alerts';
 import { PnlDb } from '@edge/pnl';
@@ -939,8 +945,16 @@ async function main() {
       void eulerLendingArbAlerts; // monitoring-only: handled above with 'info' severity
       // priceArbAlerts are dispatched above with 'info' severity (monitoring-only)
       // ptKhypeAlerts are dispatched above with 'info' severity (research-only, EM-STRAT-014-B2)
+
+      // Work-cycle health (EM-OPS-002-R3 §3): the scan pass completed. Note:
+      // sub-scanner failures are individually swallowed above (fail-soft per
+      // API), so a tick that completes is a completed scan pass even when
+      // some sub-scanners degraded — per-source freshness is deliberately
+      // uninstrumented here and reported as such.
+      recordWorkCycle('all-runner', { ok: true });
     } catch (err) {
       console.error(`[scan ${scanCount}] failed:`, err);
+      recordWorkCycle('all-runner', { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 

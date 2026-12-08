@@ -50,6 +50,10 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { appendFileSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+// EM-OPS-002-R3 §3: work-cycle health recording at the genuine repeated work
+// boundary (collectOnce). Observability-only; EI-006/EI-010 research criteria
+// and collection logic are untouched. Best-effort, never breaks a sample.
+import { recordWorkCycle, recordSourceResult } from '../lib/ops-health-cycle.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
@@ -710,6 +714,17 @@ async function collectOnce(): Promise<void> {
     cooldowns: stagedCooldowns,
   };
   commitObservation(state, obs, staged);
+
+  // Work-cycle health (EM-OPS-002-R3 §3): one work cycle = one full sample
+  // attempt at the real scan boundary, recorded while the process stays
+  // alive. Success = every declared read succeeded; any readFailure is a
+  // failed cycle. Direct data-source results recorded where this runner
+  // knows them (hyperevm-rpc reads, DefiLlama context). Observability only —
+  // no research criterion, threshold or collection behavior is changed.
+  const cycleError = readFailures.length > 0 ? `read failures: ${readFailures.join(', ')}` : undefined;
+  recordWorkCycle('limusd-monitor', { ok: readFailures.length === 0, ...(cycleError ? { error: cycleError } : {}), ts });
+  recordSourceResult('limusd-monitor', 'hyperevm-rpc', { ok: rpcSuccess, error: rpcSuccess ? undefined : `rpc reads failed: ${readFailures.join(', ')}`, ts });
+  recordSourceResult('limusd-monitor', 'defillama', { ok: defillamaSuccess, error: defillamaSuccess ? undefined : 'defillama yields unavailable', ts });
 
   console.log(`[limusd] next sample in ${POLL_INTERVAL_MS / 1000}s`);
 

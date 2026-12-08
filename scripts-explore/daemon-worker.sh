@@ -23,11 +23,26 @@ set -u
 _LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
 # shellcheck source=lib/daemon-lock.sh
 source "$_LIB_DIR/daemon-lock.sh"
+# shellcheck source=lib/manifest-gate.sh
+source "$_LIB_DIR/manifest-gate.sh"
 
 NAME="${1:?usage: daemon-worker.sh NAME SCRIPT [ARGS...]}"
 SCRIPT="${2:?usage: daemon-worker.sh NAME SCRIPT [ARGS...]}"
 shift 2
 ARGS=("$@")
+
+# ── Manifest enforcement at the worker boundary (EM-OPS-002-R3 §1) ─────
+# The general launchers (launch-all-daemons.sh, daemonctl start) and the
+# supervisor already consult the manifest before spawning. This second gate
+# closes the DIRECT-invocation path: `bash daemon-worker.sh <name> <script>`
+# must not become an alternate launch route around the service policy. The
+# check runs before any lock is taken or pid/meta written; a refused worker
+# leaves no state behind.
+verdict="$(manifest_check "$NAME")" || {
+  echo "REFUSED: $NAME — launch not authorized by the service manifest; worker exiting" >&2
+  echo "$verdict" >&2
+  exit 1
+}
 
 LOG_DIR="${EDGE_LOG_DIR:-$EDGE_ENGINE_ROOT/logs}"
 mkdir -p "$LOG_DIR" "$EDGE_RUN_DIR"

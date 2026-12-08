@@ -22,6 +22,7 @@ const OPS_HEALTH_REPORT = join(ROOT, 'packages/scanner/src/runners/ops-health-re
 const OPS_HEALTH_RECORD = join(ROOT, 'packages/scanner/src/runners/ops-health-record.ts');
 const DAEMON_WORKER = join(ROOT, 'scripts-explore/daemon-worker.sh');
 const STUB_EXIT0 = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-exit0.sh');
+const STUB_CHECKER = join(ROOT, 'packages/scanner/test/fixtures/stub-manifest-check-allow-all.sh');
 
 let tmp: string;
 function newTmp(): string {
@@ -255,7 +256,10 @@ describe('EM-OPS-002-R1 §5 operational health', () => {
     const logDir = join(dir, 'logs');
     mkdirSync(runDir, { recursive: true });
     mkdirSync(logDir, { recursive: true });
-    const envv = { ...process.env, EDGE_RUN_DIR: runDir, EDGE_LOG_DIR: logDir, EDGE_MANIFEST_ENFORCE: '0' };
+    // R3 §1: the production EDGE_MANIFEST_ENFORCE bypass is gone. The worker
+    // itself enforces the manifest, so this test INJECTS the test checker
+    // (t-cycle is intentionally not in the real manifest).
+    const envv = { ...process.env, EDGE_RUN_DIR: runDir, EDGE_LOG_DIR: logDir, EDGE_MANIFEST_CHECK_BIN: STUB_CHECKER };
     // The stub exits 0 on its first cycle → the worker records one successful
     // cycle and stops (clean exit, no restart).
     const r = spawnSync('bash', [DAEMON_WORKER, 't-cycle', STUB_EXIT0], { env: envv, encoding: 'utf8', timeout: 20000 });
@@ -272,6 +276,182 @@ describe('EM-OPS-002-R1 §5 operational health', () => {
     expect(rep.status).toBe(0);
     const out = JSON.parse(rep.stdout);
     expect(out.snapshot.services['t-cycle'].successCount).toBe(1);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── EM-OPS-002-R3 §2 — idempotent ingestion ───────────────────────────
+
+  it('H14 ingesting the same files repeatedly never re-counts records (cursors persist)', () => {
+    const dir = newTmp();
+    const statePath = join(dir, 'ops-health.json');
+    const cycles = [
+      '{"ts":"2026-12-08T05:00:00Z","ok":true,"exit":0}',
+      '{"ts":"2026-12-08T05:01:00Z","ok":false,"exit":7}',
+      '{"ts":"2026-12-08T05:02:00Z","ok":false,"exit":7}',
+    ].join('\n') + '\n';
+    const restarts = ['2026-12-08T05:01:30Z', '2026-12-08T05:02:30Z'].join('\n') + '\n';
+    // Three ingestion passes over UNCHANGED content (as three report runs
+    // would do through OpsHealthStore.load → ingest → save → load …).
+    for (let i = 0; i < 3; i++) {
+      const store = OpsHealthStore.load(statePath);
+      store.ingestCyclesFile('all-runner', cycles);
+      store.ingestRestartsFile('all-runner', restarts);
+      store.save();
+    }
+    const s = OpsHealthStore.load(statePath).snapshot().services['all-runner'];
+    expect(s.failureCount).toBe(2);
+    expect(s.successCount).toBe(1);
+    expect(s.consecutiveFailures).toBe(2);
+    expect(s.restarts).toHaveLength(2);
+    expect(s.lastFailureTs).toBe('2026-12-08T05:02:00Z');
+    expect(s.restarts[1]).toBe('2026-12-08T05:02:30Z');
+    // Cursors are persisted with the state, indexing real content lines
+    // (the phantom empty element of a trailing newline is trimmed, so the
+    // next appended record lands inside the not-yet-ingested range).
+    const raw = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(raw.ingestion['all-runner']).toEqual({ cyclesLines: 3, restartsLines: 2 });
+    // New records appended AFTER the cursor are picked up exactly once.
+    const store2 = OpsHealthStore.load(statePath);
+    store2.ingestCyclesFile('all-runner', cycles + '{"ts":"2026-12-08T05:03:00Z","ok":true,"exit":0}\n');
+    const s2 = store2.snapshot().services['all-runner'];
+    expect(s2.successCount).toBe(2);
+    expect(s2.failureCount).toBe(2);
+    expect(s2.consecutiveFailures).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H15 partial/malformed cycle lines are skipped safely and never re-read', () => {
+    const dir = newTmp();
+    const statePath = join(dir, 'ops-health.json');
+    const store = OpsHealthStore.load(statePath);
+    store.ingestCyclesFile('all-runner', [
+      '{"ts":"2026-12-08T06:00:00Z","ok":true,"exit":0}',
+      '{"ts":"2026-12-08T06:01:0', // partial write (truncated mid-line)
+      'not-json',
+      '{"ok":false,"exit":1}', // valid JSON but no ts — ok flag still honored
+      '{"ts":"2026-12-08T06:02:00Z","ok":false,"exit":1}',
+    ].join('\n'));
+    store.save();
+    const s1 = OpsHealthStore.load(statePath).snapshot().services['all-runner'];
+    expect(s1.successCount).toBe(1);
+    expect(s1.failureCount).toBe(2);
+    // Original timestamps preserved where present; record without ts got
+    // an ingestion-time timestamp (not fabricated from other lines).
+    expect(s1.lastFailureTs).toBe('2026-12-08T06:02:00Z');
+    // Re-ingest the same content → nothing changes.
+    const store2 = OpsHealthStore.load(statePath);
+    store2.ingestCyclesFile('all-runner', [
+      '{"ts":"2026-12-08T06:00:00Z","ok":true,"exit":0}',
+      '{"ts":"2026-12-08T06:01:0',
+      'not-json',
+      '{"ok":false,"exit":1}',
+      '{"ts":"2026-12-08T06:02:00Z","ok":false,"exit":1}',
+    ].join('\n'));
+    const s2 = store2.snapshot().services['all-runner'];
+    expect(s2.successCount).toBe(1);
+    expect(s2.failureCount).toBe(2);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H16 report run twice against unchanged files: counters, timestamps and findings are stable', () => {
+    const dir = newTmp();
+    const runDir = join(dir, 'run');
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'all-runner.cycles'), '{"ts":"2026-12-08T05:00:00Z","ok":true,"exit":0}\n{"ts":"2026-12-08T05:01:00Z","ok":false,"exit":1}\n');
+    writeFileSync(join(runDir, 'all-runner.restarts'), '2026-12-08T05:01:10Z\n');
+    const statePath = join(dir, 'ops-health.json');
+    const runReport = () => {
+      const r = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--run-dir', runDir, '--json'], { encoding: 'utf8', timeout: 20000 });
+      expect(r.status).toBe(0);
+      const out = JSON.parse(r.stdout);
+      return { svc: out.snapshot.services['all-runner'], findings: out.findings };
+    };
+    const run1 = runReport();
+    const run2 = runReport();
+    const run3 = runReport();
+    for (const later of [run2, run3]) {
+      expect(later.svc.failureCount).toBe(run1.svc.failureCount);
+      expect(later.svc.successCount).toBe(run1.svc.successCount);
+      expect(later.svc.consecutiveFailures).toBe(run1.svc.consecutiveFailures);
+      expect(later.svc.restarts).toEqual(run1.svc.restarts);
+      expect(later.svc.lastFailureTs).toBe(run1.svc.lastFailureTs);
+      expect(later.findings).toEqual(run1.findings);
+    }
+    expect(run1.svc.failureCount).toBe(1); // one historical failure, not three
+    expect(run1.svc.restarts).toHaveLength(1);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── EM-OPS-002-R3 §3 — work-cycle dimension (real heartbeat) ──────────
+
+  it('H17 recordWorkCycle is a distinct dimension from process lifecycle; findings prefer it', () => {
+    const dir = newTmp();
+    const statePath = join(dir, 'ops-health.json');
+    const store = OpsHealthStore.load(statePath);
+    // Process exited cleanly 3× (healthy process counters), while the scans
+    // inside the live process failed 3× (unhealthy work cycles).
+    store.recordCycle('all-runner', { ok: true, ts: '2026-12-08T06:00:00Z' });
+    store.recordWorkCycle('all-runner', { ok: false, error: 'sub-scan timeout', ts: '2026-12-08T06:01:00Z' });
+    store.recordWorkCycle('all-runner', { ok: false, error: 'sub-scan timeout', ts: '2026-12-08T06:02:00Z' });
+    store.recordWorkCycle('all-runner', { ok: false, error: 'sub-scan timeout', ts: '2026-12-08T06:03:00Z' });
+    const snap = store.snapshot();
+    expect(snap.services['all-runner'].failureCount).toBe(0); // process dimension untouched
+    expect(snap.services['all-runner'].workCycles.failureCount).toBe(3);
+    const findings = evaluateServiceHealth(snap.services['all-runner'], Date.now(), getManifestEntry('all-runner')?.dataSources ?? []);
+    const cf = findings.find((f) => f.event.kind === 'cycle-failure');
+    expect(cf).toBeTruthy();
+    expect(cf!.event.detail).toContain('work cycle');      // dimension named
+    expect(cf!.event.detail).not.toContain('process exit');
+    expect(cf!.severity).toBe('critical');                  // 3+ consecutive → critical
+    // Inferred data-source degradation keys off the WORK dimension now.
+    expect(findings.some((f) => f.event.kind === 'data-source-degraded' && f.event.detail.includes('inferred'))).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H18 the selected runners call the work-cycle recorder at their real boundaries', () => {
+    // Static wiring assertions: each named runner imports the shared recorder
+    // and calls it inside its genuine repeated-work function (collectOnce /
+    // tick / poll pass). Runners cannot be executed offline (network), so the
+    // integration path is pinned by these assertions plus H13/H17/H19
+    // behavioral coverage of the shared implementation.
+    const read = (f: string) => readFileSync(join(ROOT, 'packages/scanner/src/runners', f), 'utf8');
+    const khype = read('khype-timeseries.ts');
+    expect(khype).toContain("from '../lib/ops-health-cycle.js'");
+    expect(khype).toContain("recordWorkCycle('khype-timeseries'");
+    expect(khype).toContain("recordSourceResult('khype-timeseries', 'defillama'");
+    const limusd = read('limusd-monitor.ts');
+    expect(limusd).toContain("recordWorkCycle('limusd-monitor'");
+    expect(limusd).toContain("recordSourceResult('limusd-monitor', 'hyperevm-rpc'");
+    expect(limusd).toContain("recordSourceResult('limusd-monitor', 'defillama'");
+    const allRunner = read('all-runner.ts');
+    expect(allRunner).toContain("recordWorkCycle('all-runner'");
+    const handler = read('command-handler.ts');
+    expect(handler).toContain("recordWorkCycle('command-handler'");
+    // All four call sites sit INSIDE the repeated-work path (between the
+    // boundary function declaration and its setInterval/loop registration),
+    // not after it.
+    const between = (src: string, from: string, to: string) => {
+      const a = src.indexOf(from);
+      const b = src.indexOf(to, a);
+      return src.slice(a, b === -1 ? undefined : b);
+    };
+    expect(between(khype, 'async function collectOnce', 'setInterval(collectOnce')).toContain("recordWorkCycle('khype-timeseries'");
+    expect(between(limusd, 'async function collectOnce', 'setInterval(collectOnce')).toContain("recordWorkCycle('limusd-monitor'");
+    expect(between(allRunner, 'async function tick', 'setInterval(tick,')).toContain("recordWorkCycle('all-runner'");
+    expect(between(handler, 'async function main', 'main().catch')).toContain("recordWorkCycle('command-handler'");
+  });
+
+  it('H19 CLI work-cycle event writes the work dimension (shared implementation with runners)', () => {
+    const dir = newTmp();
+    const statePath = join(dir, 'ops-health.json');
+    const run = (a: string[]) => spawnSync(TSX, [OPS_HEALTH_RECORD, ...a], { encoding: 'utf8', timeout: 20000, env: { ...process.env } });
+    expect(run(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'ok', '--state', statePath, '--ts', '2026-12-08T06:00:00Z']).status).toBe(0);
+    expect(run(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'error', '--error', 'sub-scan timeout', '--state', statePath, '--ts', '2026-12-08T06:01:00Z']).status).toBe(0);
+    const s = OpsHealthStore.load(statePath).snapshot().services['all-runner'];
+    expect(s.workCycles.successCount).toBe(1);
+    expect(s.workCycles.failureCount).toBe(1);
+    expect(s.workCycles.lastError).toBe('sub-scan timeout');
+    expect(s.failureCount).toBe(0); // process dimension untouched
     rmSync(dir, { recursive: true, force: true });
   });
 });

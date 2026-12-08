@@ -23,6 +23,24 @@ export interface DataSourceHealth {
   lastError: string | null;
 }
 
+/** Work-cycle health — the genuine repeated work boundary INSIDE a
+ *  long-running runner (collectOnce / tick / poll pass), recorded by the
+ *  runner itself. Distinct from process-lifecycle health (child exit +
+ *  restarts): a live process with failing scans has healthy process
+ *  counters and failing work cycles (EM-OPS-002-R3 §3). */
+export interface WorkCycleHealth {
+  lastSuccessTs: string | null;
+  lastFailureTs: string | null;
+  lastError: string | null;
+  successCount: number;
+  failureCount: number;
+  consecutiveFailures: number;
+}
+
+function emptyWorkCycles(): WorkCycleHealth {
+  return { lastSuccessTs: null, lastFailureTs: null, lastError: null, successCount: 0, failureCount: 0, consecutiveFailures: 0 };
+}
+
 export interface ServiceHealth {
   serviceId: string;
   lastSuccessTs: string | null;
@@ -34,15 +52,35 @@ export interface ServiceHealth {
   restarts: string[];
   unexpectedTermination: { detected: boolean; lastTs: string | null; note: string | null };
   dataSources: Record<string, DataSourceHealth>;
+  /** Runner-recorded work cycles (scan/collect boundary). Absent in
+   *  pre-R3 state files; migrated to an empty block on load, which the
+   *  report renders as "uninstrumented" rather than healthy. */
+  workCycles: WorkCycleHealth;
+}
+
+/** Per-service ingestion cursor, persisted with the state (EM-OPS-002-R3 §2).
+ *  Counts the LEADING lines of run/<id>.cycles / run/<id>.restarts that have
+ *  already been folded in, so re-running the report never re-counts
+ *  historical records. Files are append-only, so a line index is a stable
+ *  event identity; a truncated/rotated file simply re-ingests from its
+ *  current length. */
+export interface IngestionCursor {
+  cyclesLines: number;
+  restartsLines: number;
 }
 
 export interface OpsHealthState {
   schemaVersion: string;
   updatedAt: string;
   services: Record<string, ServiceHealth>;
+  ingestion: Record<string, IngestionCursor>;
 }
 
 const MAX_RESTARTS_kept = 50;
+
+function emptyCursor(): IngestionCursor {
+  return { cyclesLines: 0, restartsLines: 0 };
+}
 
 function emptyService(serviceId: string): ServiceHealth {
   return {
@@ -56,13 +94,19 @@ function emptyService(serviceId: string): ServiceHealth {
     restarts: [],
     unexpectedTermination: { detected: false, lastTs: null, note: null },
     dataSources: {},
+    workCycles: emptyWorkCycles(),
   };
+}
+
+/** Normalize a loaded (possibly pre-R3) service record: guarantee workCycles. */
+function normalizeService(raw: ServiceHealth): ServiceHealth {
+  return { ...raw, workCycles: raw.workCycles ?? emptyWorkCycles() };
 }
 
 export class OpsHealthStore {
   private state: OpsHealthState;
   constructor(private readonly path: string) {
-    this.state = { schemaVersion: OPS_HEALTH_SCHEMA_VERSION, updatedAt: new Date().toISOString(), services: {} };
+    this.state = { schemaVersion: OPS_HEALTH_SCHEMA_VERSION, updatedAt: new Date().toISOString(), services: {}, ingestion: {} };
   }
 
   static load(path: string): OpsHealthStore {
@@ -75,7 +119,17 @@ export class OpsHealthStore {
     }
     if (text) {
       const parsed = JSON.parse(text) as OpsHealthState;
-      if (parsed.schemaVersion === OPS_HEALTH_SCHEMA_VERSION) store.state = parsed;
+      if (parsed.schemaVersion === OPS_HEALTH_SCHEMA_VERSION) {
+        // Migrate pre-R3 state files that predate the ingestion cursors and
+        // the work-cycle dimension.
+        store.state = {
+          ...parsed,
+          ingestion: parsed.ingestion ?? {},
+          services: Object.fromEntries(
+            Object.entries(parsed.services ?? {}).map(([id, s]) => [id, normalizeService(s)]),
+          ),
+        };
+      }
     }
     return store;
   }
@@ -87,6 +141,11 @@ export class OpsHealthStore {
   service(serviceId: string): ServiceHealth {
     if (!this.state.services[serviceId]) this.state.services[serviceId] = emptyService(serviceId);
     return this.state.services[serviceId];
+  }
+
+  private cursor(serviceId: string): IngestionCursor {
+    if (!this.state.ingestion[serviceId]) this.state.ingestion[serviceId] = emptyCursor();
+    return this.state.ingestion[serviceId];
   }
 
   recordCycle(serviceId: string, result: { ok: boolean; error?: string; ts?: string }): void {
@@ -128,31 +187,77 @@ export class OpsHealthStore {
     this.touch();
   }
 
-  /** Ingest a daemon-worker.sh restarts file (one ISO timestamp per line). */
+  /** Record one completed WORK cycle at the runner's genuine repeated work
+   *  boundary (EM-OPS-002-R3 §3). Keeps process-lifecycle counters untouched. */
+  recordWorkCycle(serviceId: string, result: { ok: boolean; error?: string; ts?: string }): void {
+    const s = this.service(serviceId);
+    const w = s.workCycles ?? emptyWorkCycles();
+    const ts = result.ts ?? new Date().toISOString();
+    if (result.ok) {
+      w.lastSuccessTs = ts;
+      w.successCount++;
+      w.consecutiveFailures = 0;
+    } else {
+      w.lastFailureTs = ts;
+      w.lastError = result.error ?? 'unknown error';
+      w.failureCount++;
+      w.consecutiveFailures++;
+    }
+    s.workCycles = w;
+    this.touch();
+  }
+
+  /** Ingest a daemon-worker.sh restarts file (one ISO timestamp per line),
+   *  IDEMPOTENTLY (EM-OPS-002-R3 §2): only lines beyond the persisted cursor
+   *  are folded in; blank/malformed lines are skipped safely and never
+   *  re-read; the original event timestamps are preserved. The cursor indexes
+   *  REAL content — the phantom empty element a trailing newline produces is
+   *  trimmed, so the next appended record is never skipped. */
   ingestRestartsFile(serviceId: string, content: string): void {
-    for (const line of content.split('\n')) {
-      const t = line.trim();
+    const cur = this.cursor(serviceId);
+    const lines = content.split('\n');
+    let end = lines.length;
+    while (end > 0 && lines[end - 1].trim() === '') end--;
+    const start = Math.min(cur.restartsLines, end);
+    for (let i = start; i < end; i++) {
+      const t = lines[i].trim();
       if (!t || Number.isNaN(Date.parse(t))) continue;
       this.recordRestart(serviceId, t);
     }
+    cur.restartsLines = end;
+    this.touch();
   }
 
   /**
    * Ingest a daemon-worker.sh cycles file (one JSON object per cycle, written
    * at the actual daemon loop boundary after each child exit):
    *   {"ts":"<iso>","ok":true|false,"exit":<code>}
-   * This is what connects operational health to RUNNING services — the worker
-   * appends a record per cycle (EM-OPS-002-R2 §3) and the report folds it in.
+   * IDEMPOTENT (EM-OPS-002-R3 §2): only lines beyond the persisted cursor are
+   * folded in, so running the report repeatedly against unchanged files never
+   * re-counts historical records. Malformed/partial lines are skipped safely
+   * (counted nowhere, never re-read). The original event timestamp is used
+   * verbatim — ingestion never rewrites when an event happened.
    */
   ingestCyclesFile(serviceId: string, content: string): void {
-    for (const line of content.split('\n')) {
-      const t = line.trim();
+    const cur = this.cursor(serviceId);
+    const lines = content.split('\n');
+    // The cursor indexes REAL content: trim the phantom empty element a
+    // trailing newline produces, otherwise the cursor overshoots by one and
+    // the next appended record (inside the already-covered index range)
+    // would never be ingested.
+    let end = lines.length;
+    while (end > 0 && lines[end - 1].trim() === '') end--;
+    const start = Math.min(cur.cyclesLines, end);
+    for (let i = start; i < end; i++) {
+      const t = lines[i].trim();
       if (!t) continue;
       let obj: { ts?: string; ok?: boolean; exit?: number } | null = null;
       try { obj = JSON.parse(t) as { ts?: string; ok?: boolean; exit?: number }; } catch { continue; }
       if (!obj || typeof obj.ok !== 'boolean') continue;
       this.recordCycle(serviceId, { ok: obj.ok, error: obj.ok ? undefined : `exit code ${obj.exit ?? '?'}`, ts: obj.ts });
     }
+    cur.cyclesLines = end;
+    this.touch();
   }
 
   markUnexpectedTermination(serviceId: string, note: string, ts?: string): void {

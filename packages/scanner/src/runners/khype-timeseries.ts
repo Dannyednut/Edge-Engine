@@ -37,6 +37,9 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { appendFileSync, mkdirSync, existsSync } from 'node:fs';
+// EM-OPS-002-R3 §3: work-cycle health recording at the genuine repeated work
+// boundary (collectOnce). Best-effort, never breaks a scan.
+import { recordWorkCycle, recordSourceResult } from '../lib/ops-health-cycle.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
@@ -212,6 +215,9 @@ async function collectOnce(): Promise<void> {
       note: `fetch failed: ${error}`,
     };
     appendObservation(failObs);
+    // Work-cycle health (R3 §3): the scan ran and failed at its data source.
+    recordWorkCycle('khype-timeseries', { ok: false, error: `defillama fetch failed: ${error}`, ts });
+    recordSourceResult('khype-timeseries', 'defillama', { ok: false, error: error ?? 'fetch failed', ts });
     collecting = false;
     return;
   }
@@ -229,6 +235,10 @@ async function collectOnce(): Promise<void> {
       note: 'API returned 0 pools',
     };
     appendObservation(emptyObs);
+    // Work-cycle health (R3 §3): source reachable but returned no data —
+    // a degraded cycle, not a source outage.
+    recordWorkCycle('khype-timeseries', { ok: false, error: 'defillama returned 0 pools', ts });
+    recordSourceResult('khype-timeseries', 'defillama', { ok: true, ts });
     collecting = false;
     return;
   }
@@ -261,6 +271,10 @@ async function collectOnce(): Promise<void> {
   };
 
   appendObservation(observation);
+  // Work-cycle health (R3 §3): one successful collect cycle at the real
+  // scan boundary — recorded while the process stays alive, not on exit.
+  recordWorkCycle('khype-timeseries', { ok: true, ts });
+  recordSourceResult('khype-timeseries', 'defillama', { ok: true, ts });
   console.log(`[kHYPE] sample saved: ${matched.length}/${pools.length} pools matched (${fetchMs}ms)`);
   for (const p of matched) {
     const apyStr = p.apy === null ? 'MISSING' : p.apy.toFixed(4) + '%';
