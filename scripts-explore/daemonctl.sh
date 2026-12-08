@@ -17,6 +17,8 @@ set -u
 _LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
 # shellcheck source=lib/daemon-lock.sh
 source "$_LIB_DIR/daemon-lock.sh"
+# shellcheck source=lib/manifest-gate.sh
+source "$_LIB_DIR/manifest-gate.sh"
 
 FLEET="${EDGE_DAEMON_LIST:-$EDGE_ENGINE_ROOT/scripts-explore/daemons.list}"
 
@@ -31,6 +33,14 @@ shift || true
 case "$cmd" in
   start)
     name="${1:?start NAME SCRIPT [ARGS...]}"; script="${2:?}"; shift 2 || true
+    # Launch-boundary enforcement (EM-OPS-002-R2 §1): refuse to start any
+    # service the safe manifest does not authorize. An explicit start of a
+    # refused service is an error, not a silent skip.
+    verdict="$(manifest_check "$name")" || {
+      echo "$verdict"
+      echo "REFUSED: $name — launch not authorized by the service manifest"
+      exit 1
+    }
     if daemon_alive "$name"; then
       echo "SKIP: $name already running (pid $(daemon_recorded_pid "$name" 2>/dev/null || echo '?'))"
       exit 0

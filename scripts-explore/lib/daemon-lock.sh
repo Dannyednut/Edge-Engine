@@ -143,7 +143,14 @@ daemon_ensure_running() {
     return 0
   fi
   daemon_clear_stale "$name"
-  setsid bash "$WORKER_SCRIPT" "$name" "$script" $args </dev/null >/dev/null 2>&1 9>&- &
+  # Close fd 9 (any caller-held per-service lock) AND fd 8 (the supervisor
+  # single-instance lock) for the spawned worker so neither flock is inherited
+  # by the worker or its tsx/bash children. Without 8>&-, a worker spawned by
+  # a `--once` supervisor would inherit the supervisor lock and keep it held
+  # after the supervisor exits, blocking a later supervisor start. Without
+  # 9>&-, a worker's child would inherit the per-service lock and keep it held
+  # after the worker dies, blocking supervisor recovery (EM-OPS-002-R2 §2).
+  setsid bash "$WORKER_SCRIPT" "$name" "$script" $args </dev/null >/dev/null 2>&1 9>&- 8>&- &
   # Wait for the winning worker to claim its pid file.
   local i=0
   while [ "$i" -lt 20 ]; do

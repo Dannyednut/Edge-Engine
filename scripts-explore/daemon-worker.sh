@@ -74,13 +74,16 @@ CHILD_PID=0
 # Background the external command directly (NOT a bash function): a
 # function fork would keep the worker's own argv, creating a second
 # process that collides with the worker identity marker.
+# 9>&- closes the worker's per-service lock fd for the child so an orphaned
+# child (wrapper killed while the child survives) cannot retain the
+# per-service lock and block supervisor recovery (EM-OPS-002-R2 §2).
 launch_child() {
   case "$SCRIPT" in
     *.ts|*.tsx|*.mts|*.cts)
-      "$EDGE_ENGINE_ROOT/node_modules/.bin/tsx" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"} &
+      "$EDGE_ENGINE_ROOT/node_modules/.bin/tsx" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"} 9>&- &
       ;;
     *)
-      bash "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"} &
+      bash "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"} 9>&- &
       ;;
   esac
   CHILD_PID=$!
@@ -91,6 +94,15 @@ while true; do
   wait "$CHILD_PID"
   EXIT=$?
   CHILD_PID=0
+  # Operational health wiring (EM-OPS-002-R2 §3): append one JSON record per
+  # cycle to run/<NAME>.cycles at the real loop boundary. ops-health-report
+  # folds this into last-success/last-error and failure counts via
+  # OpsHealthStore.ingestCyclesFile, so health is driven by RUNNING services,
+  # not an empty state file.
+  printf '{"ts":"%s","ok":%s,"exit":%s}\n' \
+    "$(date -Iseconds)" \
+    "$([ "$EXIT" -eq 0 ] && echo true || echo false)" \
+    "$EXIT" >> "$EDGE_RUN_DIR/$NAME.cycles"
   if [ "$EXIT" -eq 0 ]; then
     # Clean exit → the service intended to stop. Do not restart.
     log "$NAME exited cleanly (code 0) — worker stopping"

@@ -25,7 +25,11 @@ let tmp: string;
 let supervisors: ChildProcess[] = [];
 
 function env(): NodeJS.ProcessEnv {
-  return { ...process.env, EDGE_RUN_DIR: join(tmp, 'run'), EDGE_LOG_DIR: join(tmp, 'logs') };
+  // EDGE_MANIFEST_ENFORCE=0 disables the launch-boundary manifest gate so
+  // these process-integrity tests can exercise locking against stub services
+  // (t-conc, t-rep, ...) that are intentionally NOT in the safe manifest.
+  // The manifest gate itself is tested in service-manifest.test.ts (B-series).
+  return { ...process.env, EDGE_RUN_DIR: join(tmp, 'run'), EDGE_LOG_DIR: join(tmp, 'logs'), EDGE_MANIFEST_ENFORCE: '0' };
 }
 
 function setupTmp(fleetEntries: string[]) {
@@ -105,6 +109,7 @@ afterEach(() => {
 
 const STUB_ALIVE = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-alive.sh');
 const STUB_QUIT = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-quit.sh');
+const STUB_RECORD = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-alive-record.sh');
 
 describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
   it('C1 concurrent launch: 10 parallel launcher invocations yield exactly one worker', async () => {
@@ -236,5 +241,92 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
     const r = launcher(fleet); // unrelated fleet starts only t-ok
     expect(r.stdout).toContain('Started daemon: t-ok');
     expect(countWorkers('t-ok')).toBe(1);
+  });
+
+  // ── EM-OPS-002-R2 §1 — manifest gate at the launch boundary ───────────
+
+  it('B3 launch-all refuses a manifest-blocked service and starts an allowed one', () => {
+    // Fleet maps manifest-known ids to the stub script. EDGE_MANIFEST_ENFORCE=1
+    // (the default in production) turns the gate on for this test.
+    const { fleet } = setupTmp([
+      'paper-trader:' + STUB_ALIVE + ':',
+      'evidence-export:' + STUB_ALIVE + ':',
+    ]);
+    const r = spawnSync('bash', [LAUNCHER], {
+      env: { ...process.env, EDGE_RUN_DIR: join(tmp, 'run'), EDGE_LOG_DIR: join(tmp, 'logs'), EDGE_DAEMON_LIST: fleet, EDGE_MANIFEST_ENFORCE: '1' },
+      encoding: 'utf8', timeout: 20000,
+    });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('REFUSED: paper-trader');
+    expect(r.stdout).toContain('Started daemon: evidence-export');
+    // paper-trader was NOT started; evidence-export was.
+    expect(countWorkers('paper-trader')).toBe(0);
+    expect(countWorkers('evidence-export')).toBe(1);
+  });
+
+  it('B4 daemonctl start refuses an explicit paper-trader start (exit 1)', () => {
+    const { fleet } = setupTmp([]);
+    const r = spawnSync('bash', [DAEMONCTL, 'start', 'paper-trader', STUB_ALIVE], {
+      env: { ...process.env, EDGE_RUN_DIR: join(tmp, 'run'), EDGE_LOG_DIR: join(tmp, 'logs'), EDGE_DAEMON_LIST: fleet, EDGE_MANIFEST_ENFORCE: '1' },
+      encoding: 'utf8', timeout: 20000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('REFUSED');
+    expect(countWorkers('paper-trader')).toBe(0);
+  });
+
+  // ── EM-OPS-002-R2 §2 — file-descriptor inheritance regressions ────────
+
+  it('C10 supervisor fd 8 is not inherited by the worker (a later supervisor can start)', () => {
+    const { fleet } = setupTmp(['t-fd8:' + STUB_ALIVE + ':']);
+    // First --once supervisor acquires fd 8, starts the worker, exits.
+    const first = supervisorOnce(fleet);
+    expect(first.stdout).toContain('STARTED: t-fd8');
+    const workerPid = recordedPid('t-fd8');
+    expect(pidAlive(workerPid)).toBe(true);
+    // The worker keeps running. A second --once supervisor must be able to
+    // acquire the supervisor lock (fd 8): the worker did NOT inherit it.
+    // Before the 8>&- fix the worker held fd 8 and the second supervisor
+    // would print "already running" and fail to enter recovery.
+    const second = supervisorOnce(fleet);
+    expect(second.stdout).not.toContain('already running');
+    expect(second.stdout).toContain('Daemon supervisor started');
+    // Recovery sees the worker alive → no duplicate, no restart.
+    expect(second.stdout).not.toContain('RESTARTING: t-fd8');
+    expect(countWorkers('t-fd8')).toBe(1);
+  });
+
+  it('C11 worker fd 9 is not inherited by the child; recovery succeeds after wrapper kill', () => {
+    const { fleet } = setupTmp(['t-fd9:' + STUB_RECORD + ':']);
+    ctl(['start', 't-fd9', STUB_RECORD], fleet);
+    const workerPid = recordedPid('t-fd9');
+    // Wait for the stub to record its (soon-to-be-orphaned) pid.
+    let childPid = 0;
+    for (let i = 0; i < 50 && !childPid; i++) {
+      const p = join(tmp, 'run', 'stub-recorded.pid');
+      if (existsSync(p)) childPid = Number(readFileSync(p, 'utf8').trim());
+      if (!childPid) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+    expect(childPid).toBeGreaterThan(0);
+    expect(pidAlive(childPid)).toBe(true);
+    // Kill ONLY the wrapper (SIGKILL, not the group). The child survives,
+    // orphaned. Before the 9>&- fix the orphan child retained the per-service
+    // lock and supervisor recovery printed "lock busy"; after the fix the lock
+    // is released and recovery restarts the worker.
+    process.kill(workerPid, 'SIGKILL');
+    let dead = false;
+    for (let i = 0; i < 50 && !dead; i++) { dead = !pidAlive(workerPid); if (!dead) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); }
+    expect(dead).toBe(true);
+    // The orphan child is still alive (it must NOT hold fd 9 after the fix).
+    expect(pidAlive(childPid)).toBe(true);
+    const rec = supervisorOnce(fleet);
+    expect(rec.stdout).toContain('RESTARTING: t-fd9');
+    expect(rec.stdout).toContain('STARTED: t-fd9');
+    expect(rec.stdout).not.toContain('lock busy');
+    const newPid = recordedPid('t-fd9');
+    expect(newPid).not.toBe(workerPid);
+    expect(countWorkers('t-fd9')).toBe(1);
+    // Cleanup the orphaned child explicitly (it is not in the new worker's group).
+    try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
   });
 });

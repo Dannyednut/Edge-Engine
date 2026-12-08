@@ -19,6 +19,8 @@ set -u
 _LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
 # shellcheck source=lib/daemon-lock.sh
 source "$_LIB_DIR/daemon-lock.sh"
+# shellcheck source=lib/manifest-gate.sh
+source "$_LIB_DIR/manifest-gate.sh"
 
 FLEET="${EDGE_DAEMON_LIST:-$EDGE_ENGINE_ROOT/scripts-explore/daemons.list}"
 
@@ -27,6 +29,7 @@ mkdir -p "$EDGE_RUN_DIR" logs
 
 started=0
 skipped=0
+refused=0
 while IFS= read -r entry || [ -n "$entry" ]; do
   case "$entry" in ''|'#'*) continue ;; esac
   name="${entry%%:*}"
@@ -34,6 +37,17 @@ while IFS= read -r entry || [ -n "$entry" ]; do
   script="${rest%%:*}"
   arg="${rest#*:}"
   [ "$arg" = "$rest" ] && arg=""
+
+  # Launch-boundary enforcement (EM-OPS-002-R2 §1): refuse to start any
+  # service the safe manifest does not authorize. A refused service is
+  # skipped (never started), not errored, so one refused entry does not
+  # block the rest of the fleet.
+  verdict="$(manifest_check "$name")" || {
+    echo "$verdict"
+    echo "REFUSED: $name — launch not authorized by the service manifest; skipping"
+    refused=$((refused + 1))
+    continue
+  }
 
   if daemon_alive "$name"; then
     pid="$(daemon_recorded_pid "$name" 2>/dev/null || echo '?')"
@@ -56,7 +70,7 @@ while IFS= read -r entry || [ -n "$entry" ]; do
 done < "$FLEET"
 
 echo ""
-echo "Fleet processed from daemons.list: started=$started skipped=$skipped"
+echo "Fleet processed from daemons.list: started=$started skipped=$skipped refused=$refused"
 echo "Status:      bash scripts-explore/daemonctl.sh status"
 echo "Stop one:    bash scripts-explore/daemonctl.sh stop <name>"
 echo "Stop all:    bash scripts-explore/daemonctl.sh stop-all"

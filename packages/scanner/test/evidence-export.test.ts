@@ -111,7 +111,7 @@ describe('EM-OPS-002-R1 §4 evidence export', () => {
     const { outDir, manifest } = exportEvidence([{ id: 'empty', path: empty }], join(dir, 'out'));
     expect(manifest.sources[0].recordsRead).toBe(0);
     expect(manifest.sources[0].recordsExported).toBe(0);
-    expect(manifest.totals.complete).toBe(true);
+    expect(manifest.totals.exportIntegrityVerified).toBe(true);
     expect(verifyExport(outDir)).toEqual([]);
     // A zero-byte records.jsonl exists — the export is explicit about emptiness.
     expect(existsSync(join(outDir, 'records.jsonl'))).toBe(true);
@@ -129,5 +129,53 @@ describe('EM-OPS-002-R1 §4 evidence export', () => {
     expect(malformed.payload.raw).toBe('{"ts":"2026-10-14T00:00:00Z",n:1}');
     // malformed lines are exported verbatim AND counted; recordsRead = all lines read
     expect(manifest.totals.recordsRead).toBe(2);
+  });
+
+  // ── EM-OPS-002-R2 §4 — integrity vs source completeness ───────────────
+
+  it('E8 source coverage is reported separately from export integrity', () => {
+    const dir = newTmp();
+    // One source with gaps + duplicates, one clean source.
+    const dup = writeSource('dup.jsonl', [
+      { ts: '2026-10-14T00:00:00Z', n: 1 },
+      { ts: '2026-10-14T00:00:00Z', n: 1 }, // duplicate
+      { ts: '2026-10-14T03:00:00Z', n: 2 }, // cadence gap (30m expected)
+    ]);
+    const clean = writeSource('clean.jsonl', [{ ts: '2026-10-14T00:00:00Z', n: 1 }]);
+    const { manifest } = exportEvidence(
+      [{ id: 'dup', path: dup, cadenceMinutes: 30 }, { id: 'clean', path: clean }],
+      join(dir, 'out'),
+    );
+    // Integrity: the artifact was written + hash-verified → true regardless of
+    // source gaps/duplicates.
+    expect(manifest.totals.exportIntegrityVerified).toBe(true);
+    // Source completeness: gaps and duplicates are source issues, counted per
+    // source, NOT rolled into the integrity flag.
+    expect(manifest.totals.sourceCoverage.sourcesWithGaps).toBe(1);
+    expect(manifest.totals.sourceCoverage.sourcesWithDuplicates).toBe(1);
+    expect(manifest.totals.sourceCoverage.sourcesWithMalformed).toBe(0);
+    expect(manifest.totals.sourceCoverage.note).toContain('independent of export integrity');
+    // The old misleading `complete` field is gone.
+    expect((manifest.totals as Record<string, unknown>).complete).toBeUndefined();
+  });
+
+  it('E9 gap-detection assumptions are preserved so a reviewer can reproduce the classification', () => {
+    const dir = newTmp();
+    const src = writeSource('seq.jsonl', [
+      { ts: '2026-10-14T00:00:00Z', n: 1 },
+      { ts: '2026-10-14T00:30:00Z', n: 2 },
+      { ts: '2026-10-14T01:00:00Z', n: 5 }, // 3,4 missing
+    ]);
+    const { manifest } = exportEvidence([{ id: 'seq', path: src, sequenceKey: 'n', cadenceMinutes: 30 }], join(dir, 'out'));
+    // Per-source assumptions are carried into the manifest.
+    expect(manifest.sources[0].sequenceKey).toBe('n');
+    expect(manifest.sources[0].cadenceMinutes).toBe(30);
+    // The rules are recorded at the manifest level so the gap classification is
+    // reproducible without reading the source code.
+    expect(manifest.gapDetection.sequenceHoleRule).toContain('sequenceKey');
+    expect(manifest.gapDetection.sequenceHoleRule).toContain('prevSeq+1');
+    expect(manifest.gapDetection.cadenceRule).toContain('cadenceMinutes*1.5');
+    // And the rules reproduce: 2 sequence holes (3,4) → 2 gap records.
+    expect(manifest.totals.gapRecords).toBeGreaterThanOrEqual(2);
   });
 });

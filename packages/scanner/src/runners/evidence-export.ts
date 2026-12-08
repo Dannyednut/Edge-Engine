@@ -86,6 +86,7 @@ async function main(): Promise<void> {
     bundleLine = `\nBundle: ${archive}`;
   }
 
+  const cov = manifest.totals.sourceCoverage;
   const summary = [
     `Evidence export complete (schema ${manifest.schemaVersion})`,
     `  export id : ${manifest.exportId}`,
@@ -93,9 +94,11 @@ async function main(): Promise<void> {
     ...manifest.sources.map((s) =>
       `  source ${s.id}: ${s.recordsExported} exported ` +
       `(${s.gapRecords} gaps, ${s.duplicateRecords} duplicates, ${s.malformedLines} malformed) ` +
-      `span ${s.firstPayloadTs ?? '?'} .. ${s.lastPayloadTs ?? '?'}`
+      `span ${s.firstPayloadTs ?? '?'} .. ${s.lastPayloadTs ?? '?'}` +
+      `${s.cadenceMinutes ? ` [cadence ${s.cadenceMinutes}m]` : ''}${s.sequenceKey ? ` [seqKey ${s.sequenceKey}]` : ''}`
     ),
-    `  totals    : ${manifest.totals.recordsExported} records, complete=${manifest.totals.complete}`,
+    `  totals    : ${manifest.totals.recordsExported} records; exportIntegrityVerified=${manifest.totals.exportIntegrityVerified}`,
+    `  coverage  : ${cov.sourcesWithGaps} source(s) with gaps, ${cov.sourcesWithDuplicates} with duplicates, ${cov.sourcesWithMalformed} malformed (source completeness, separate from integrity)`,
     `  manifest  : ${join(outDir, 'manifest.json')} (SHA-256 verified on write)${bundleLine}`,
   ].join('\n');
   console.log(summary);

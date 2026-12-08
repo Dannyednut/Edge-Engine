@@ -41,6 +41,29 @@ function ingestWorkerRestarts(store: OpsHealthStore, runDir: string): string[] {
   return ingested;
 }
 
+/**
+ * Ingest daemon-worker.sh cycle files (run/<name>.cycles, one JSON object per
+ * cycle written at the real loop boundary). This is what connects operational
+ * health to RUNNING services (EM-OPS-002-R2 §3): the worker appends a record
+ * per child exit and the report folds it into last-success/last-error/failure
+ * counts via OpsHealthStore.ingestCyclesFile.
+ */
+function ingestWorkerCycles(store: OpsHealthStore, runDir: string): string[] {
+  const ingested: string[] = [];
+  if (!existsSync(runDir)) return ingested;
+  for (const f of readdirSync(runDir)) {
+    if (!f.endsWith('.cycles')) continue;
+    const serviceId = f.replace(/\.cycles$/, '');
+    try {
+      store.ingestCyclesFile(serviceId, readFileSync(join(runDir, f), 'utf8'));
+      ingested.push(serviceId);
+    } catch {
+      // unreadable cycles file — leave the service as recorded
+    }
+  }
+  return ingested;
+}
+
 function renderService(s: ServiceHealth, nowMs: number): string[] {
   const lines: string[] = [];
   const entry = getManifestEntry(s.serviceId);
@@ -67,27 +90,38 @@ function renderService(s: ServiceHealth, nowMs: number): string[] {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const statePath = argValue('--state', args) ?? 'data/ops-health.json';
+  const runDir = argValue('--run-dir', args) ?? 'run';
   const doNotify = args.includes('--notify');
   const asJson = args.includes('--json');
 
   const store = OpsHealthStore.load(statePath);
-  const ingested = ingestWorkerRestarts(store, 'run');
+  const ingestedRestarts = ingestWorkerRestarts(store, runDir);
+  const ingestedCycles = ingestWorkerCycles(store, runDir);
+  // Persist the folded-in cycle/restart records so a later report (or a
+  // Supervisor-side read of data/ops-health.json) sees real per-service
+  // last-success/last-error state, not an empty file (EM-OPS-002-R2 §3).
+  store.save();
   const snapshot = store.snapshot();
   const nowMs = Date.now();
-  const findings = evaluateHealthState(snapshot, nowMs);
+  // Pass manifest-declared data sources so data-source-degraded findings can
+  // be inferred from cycle failures even before a runner records direct
+  // freshness.
+  const dataSourceLookup = (serviceId: string): string[] => getManifestEntry(serviceId)?.dataSources ?? [];
+  const findings = evaluateHealthState(snapshot, nowMs, dataSourceLookup);
 
   const suppressed = SERVICE_MANIFEST.filter((s) => s.serviceClass === 'disabled-suppressed');
 
   if (asJson) {
-    console.log(JSON.stringify({ snapshot, findings, suppressed: suppressed.map((s) => s.id) }, null, 2));
+    console.log(JSON.stringify({ snapshot, findings, suppressed: suppressed.map((s) => s.id), ingestedCycles: ingestedCycles, ingestedRestarts }, null, 2));
   } else {
     const lines: string[] = [];
-    lines.push('=== Operational Health Digest (EM-OPS-002-R1 §5) ===');
-    lines.push(`state file: ${statePath}; worker restarts ingested for: ${ingested.length ? ingested.join(', ') : '(none)'}`);
+    lines.push('=== Operational Health Digest (EM-OPS-002-R1 §5 / R2 §3) ===');
+    const cycleLine = ingestedCycles.length ? `; cycles ingested for: ${ingestedCycles.join(', ')}` : '';
+    lines.push(`state file: ${statePath}; worker restarts ingested for: ${ingestedRestarts.length ? ingestedRestarts.join(', ') : '(none)'}${cycleLine}`);
     lines.push('');
     const services = Object.values(snapshot.services);
     if (services.length === 0) {
-      lines.push('(no service health recorded yet — services record cycles via OpsHealthStore)');
+      lines.push('(no service health recorded yet — daemon-worker.sh appends run/<name>.cycles per cycle)');
     } else {
       for (const s of services) lines.push(...renderService(s, nowMs), '');
     }

@@ -579,12 +579,16 @@ describe('EM-STRAT-012 submission-sink census — Phase-0.5 + R2 perimeter', () 
       expect(active).not.toContain(f);
     }
     // Every managed entry must be an alert/monitor script.
-    for (const known of ['telegram-listener', 'command-handler', 'realtime-opp-alerts', 'opp-db', 'hl-funding-alerts', 'paper-trader', 'risk-dashboard', 'wallet-funding-alert', 'realtime-spread-monitor', 'khype-timeseries', 'limusd-monitor']) {
+    for (const known of ['telegram-listener', 'command-handler', 'realtime-opp-alerts', 'opp-db', 'hl-funding-alerts', 'risk-dashboard', 'wallet-funding-alert', 'realtime-spread-monitor', 'khype-timeseries', 'limusd-monitor']) {
       expect(active).toContain(known);
     }
     // EI-S008 (khype-cadence-sampler) exclusion stays visible, not silent.
     expect(src).toMatch(/^\s*#\s*khype-cadence-sampler:/m);
     expect(active).not.toContain('khype-cadence-sampler');
+    // EM-OPS-002-R2 §1: paper-trader is removed from the general fleet
+    // (paper-only research scratch); the exclusion must stay visible.
+    expect(src).toMatch(/^\s*#\s*paper-trader:/m);
+    expect(active).not.toContain('paper-trader');
   });
 
   // ── Per-file inventory: exact occurrence counts ─────────────────────────

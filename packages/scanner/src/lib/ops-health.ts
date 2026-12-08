@@ -137,6 +137,24 @@ export class OpsHealthStore {
     }
   }
 
+  /**
+   * Ingest a daemon-worker.sh cycles file (one JSON object per cycle, written
+   * at the actual daemon loop boundary after each child exit):
+   *   {"ts":"<iso>","ok":true|false,"exit":<code>}
+   * This is what connects operational health to RUNNING services — the worker
+   * appends a record per cycle (EM-OPS-002-R2 §3) and the report folds it in.
+   */
+  ingestCyclesFile(serviceId: string, content: string): void {
+    for (const line of content.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      let obj: { ts?: string; ok?: boolean; exit?: number } | null = null;
+      try { obj = JSON.parse(t) as { ts?: string; ok?: boolean; exit?: number }; } catch { continue; }
+      if (!obj || typeof obj.ok !== 'boolean') continue;
+      this.recordCycle(serviceId, { ok: obj.ok, error: obj.ok ? undefined : `exit code ${obj.exit ?? '?'}`, ts: obj.ts });
+    }
+  }
+
   markUnexpectedTermination(serviceId: string, note: string, ts?: string): void {
     const s = this.service(serviceId);
     s.unexpectedTermination = { detected: true, lastTs: ts ?? new Date().toISOString(), note };

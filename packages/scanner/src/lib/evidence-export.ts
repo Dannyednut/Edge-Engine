@@ -53,6 +53,29 @@ export interface SourceExportSummary {
   duplicateRecordIds: string[];
   firstPayloadTs: string | null;
   lastPayloadTs: string | null;
+  /** R2 §4: the assumptions used to infer gaps for this source, preserved so
+   *  a reviewer can reproduce the gap classification. */
+  sequenceKey?: string;
+  cadenceMinutes?: number;
+}
+
+/** R2 §4: the gap-detection rules, recorded in the manifest so a reviewer can
+ *  reproduce how missing observations were classified. */
+export interface GapDetectionRules {
+  sequenceHoleRule: string;
+  cadenceRule: string;
+}
+
+/** R2 §4: source coverage is reported SEPARATELY from export integrity.
+ *  Integrity = the export artifact was fully written and hash-verified.
+ *  Source coverage = whether the sources contained all expected observations
+ *  (gaps/duplicates/malformed lines are source-completeness issues, NOT
+ *  integrity issues). Do not conflate them. */
+export interface SourceCoverage {
+  sourcesWithGaps: number;
+  sourcesWithDuplicates: number;
+  sourcesWithMalformed: number;
+  note: string;
 }
 
 export interface EvidenceManifest {
@@ -62,13 +85,18 @@ export interface EvidenceManifest {
   tool: string;
   sources: SourceExportSummary[];
   files: Array<{ name: string; sha256: string; bytes: number; records: number }>;
+  gapDetection: GapDetectionRules;
   totals: {
     recordsRead: number;
     recordsExported: number;
     gapRecords: number;
     duplicateRecords: number;
     malformedLines: number;
-    complete: boolean;
+    /** True iff every output file was written and SHA-256 hash-verified on
+     *  write (artifact integrity). verifyExport() re-checks this on read. */
+    exportIntegrityVerified: boolean;
+    /** Source completeness, reported separately from integrity (R2 §4). */
+    sourceCoverage: SourceCoverage;
   };
   notes: string[];
 }
@@ -210,10 +238,16 @@ export function exportEvidence(sources: EvidenceSourceSpec[], outDir: string, op
       duplicateRecordIds: dupIds,
       firstPayloadTs: firstTs,
       lastPayloadTs: lastTs,
+      sequenceKey: spec.sequenceKey,
+      cadenceMinutes: spec.cadenceMinutes,
     });
     totals.recordsExported += exported;
     totals.gapRecords += gaps;
   }
+
+  const sourcesWithGaps = summaries.filter((s) => s.gapRecords > 0).length;
+  const sourcesWithDuplicates = summaries.filter((s) => s.duplicateRecords > 0).length;
+  const sourcesWithMalformed = summaries.filter((s) => s.malformedLines > 0).length;
 
   writeFileSync(recordsPath, recordLines.join('\n') + (recordLines.length ? '\n' : ''));
   fileHashes.push({ name: 'records.jsonl', sha256: sha256File(recordsPath), bytes: statSync(recordsPath).size, records: recordLines.length });
@@ -225,17 +259,28 @@ export function exportEvidence(sources: EvidenceSourceSpec[], outDir: string, op
     tool: 'packages/scanner/src/runners/evidence-export.ts',
     sources: summaries,
     files: fileHashes,
+    gapDetection: {
+      sequenceHoleRule: 'When a source declares a sequenceKey (integer counter), a hole between prevSeq+1 and cur emits one __gap record per missing integer; payloads are never fabricated to fill holes.',
+      cadenceRule: 'When a source declares cadenceMinutes, a timestamp delta exceeding cadenceMinutes*1.5 between consecutive records emits one __gap record spanning [fromTs,toTs]; the threshold multiplier is explicit so the classification is reproducible.',
+    },
     totals: {
       recordsRead: totals.recordsRead,
       recordsExported: totals.recordsExported,
       gapRecords: totals.gapRecords,
       duplicateRecords: totals.duplicateRecords,
       malformedLines: totals.malformedLines,
-      complete: true,
+      exportIntegrityVerified: true,
+      sourceCoverage: {
+        sourcesWithGaps,
+        sourcesWithDuplicates,
+        sourcesWithMalformed,
+        note: 'Source coverage is independent of export integrity: gaps, duplicates and malformed lines describe the SOURCE, not the export artifact. exportIntegrityVerified=true means only that the export files were written and hash-verified.',
+      },
     },
     notes: [
       'Payloads are verbatim source records; nothing is reconstructed or backfilled.',
       'Gaps are explicit __gap records; duplicates are dropped and listed by recordId.',
+      'exportIntegrityVerified (artifact integrity) and sourceCoverage (source completeness) are reported separately (EM-OPS-002-R2 §4).',
       ...notes,
     ],
   };

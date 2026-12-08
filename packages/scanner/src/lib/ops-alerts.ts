@@ -17,7 +17,7 @@
  * live Telegram message is ever sent from this module or its tests.
  */
 import type { Alert } from '@edge/types';
-import { crashLoopStatus, type OpsHealthState, type ServiceHealth } from './ops-health.js';
+import { crashLoopStatus, sourceFreshness, type OpsHealthState, type ServiceHealth } from './ops-health.js';
 
 export interface OpsEvent {
   kind: 'cycle-failure' | 'data-source-degraded' | 'unexpected-termination' | 'crash-loop';
@@ -56,8 +56,24 @@ export interface HealthFinding {
   severity: 'warning' | 'critical';
 }
 
-/** Evaluate one service snapshot against the §5 rules. Pure. */
-export function evaluateServiceHealth(service: ServiceHealth, nowMs = Date.now()): HealthFinding[] {
+/** Evaluate one service snapshot against the §5 rules. Pure.
+ *
+ *  `declaredDataSources` (from the safe service manifest) lets the evaluator
+ *  raise data-source-degraded findings in two ways (EM-OPS-002-R2 §3):
+ *    1. Direct: a recorded source whose freshness is stale/never, or that has
+ *       consecutive failures.
+ *    2. Inferred: when a service has consecutive cycle failures (now wired
+ *       from the actual daemon loop via run/<name>.cycles) but no direct
+ *       freshness record for a declared source, that source is inferred
+ *       degraded — cycle failures imply source trouble. One finding per
+ *       service (not per source) to avoid alert spam.
+ */
+export function evaluateServiceHealth(
+  service: ServiceHealth,
+  nowMs = Date.now(),
+  declaredDataSources: string[] = [],
+  maxAgeMinutes = 30,
+): HealthFinding[] {
   const findings: HealthFinding[] = [];
   if (service.consecutiveFailures > 0 && service.lastError) {
     const event: OpsEvent = {
@@ -67,6 +83,32 @@ export function evaluateServiceHealth(service: ServiceHealth, nowMs = Date.now()
       consecutiveFailures: service.consecutiveFailures,
     };
     findings.push({ event, severity: severityForEvent(event) });
+  }
+  // Direct data-source degradation: a recorded source that is stale/never or
+  // has consecutive failures.
+  for (const [id, ds] of Object.entries(service.dataSources)) {
+    const fresh = sourceFreshness(service, id, maxAgeMinutes, nowMs);
+    if (fresh !== 'fresh' || ds.consecutiveFailures > 0) {
+      const event: OpsEvent = {
+        kind: 'data-source-degraded',
+        serviceId: service.serviceId,
+        detail: `source ${id} ${fresh}${ds.consecutiveFailures > 0 ? ` (${ds.consecutiveFailures} consecutive failures)` : ''}${ds.lastError ? `: ${ds.lastError}` : ''}`,
+      };
+      findings.push({ event, severity: severityForEvent(event) });
+    }
+  }
+  // Inferred data-source degradation: cycle failures (wired from the real
+  // daemon loop) imply declared-but-unrecorded sources are degraded.
+  if (service.consecutiveFailures > 0 && declaredDataSources.length > 0) {
+    const unrecorded = declaredDataSources.filter((d) => !service.dataSources[d]);
+    if (unrecorded.length > 0) {
+      const event: OpsEvent = {
+        kind: 'data-source-degraded',
+        serviceId: service.serviceId,
+        detail: `${unrecorded.length} declared source(s) [${unrecorded.join(', ')}] inferred degraded from ${service.consecutiveFailures} consecutive cycle failure(s) (no direct freshness record)`,
+      };
+      findings.push({ event, severity: severityForEvent(event) });
+    }
   }
   const cl = crashLoopStatus(service, 10, 3, nowMs);
   if (cl.crashLoop) {
@@ -88,7 +130,18 @@ export function evaluateServiceHealth(service: ServiceHealth, nowMs = Date.now()
   return findings;
 }
 
-/** Evaluate a whole state snapshot. Pure. */
-export function evaluateHealthState(state: OpsHealthState, nowMs = Date.now()): HealthFinding[] {
-  return Object.values(state.services).flatMap((s) => evaluateServiceHealth(s, nowMs));
+/** Evaluate a whole state snapshot. Pure.
+ *
+ *  `dataSourceLookup` (optional) returns the manifest-declared data sources
+ *  for a service id, so data-source-degraded findings can be inferred from
+ *  cycle failures even before a runner records direct freshness.
+ */
+export function evaluateHealthState(
+  state: OpsHealthState,
+  nowMs = Date.now(),
+  dataSourceLookup?: (serviceId: string) => string[],
+): HealthFinding[] {
+  return Object.values(state.services).flatMap((s) =>
+    evaluateServiceHealth(s, nowMs, dataSourceLookup?.(s.serviceId) ?? []),
+  );
 }

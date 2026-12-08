@@ -21,6 +21,8 @@ set -u
 _LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
 # shellcheck source=lib/daemon-lock.sh
 source "$_LIB_DIR/daemon-lock.sh"
+# shellcheck source=lib/manifest-gate.sh
+source "$_LIB_DIR/manifest-gate.sh"
 
 FLEET="${EDGE_DAEMON_LIST:-$EDGE_ENGINE_ROOT/scripts-explore/daemons.list}"
 ONCE=0
@@ -46,6 +48,13 @@ recovery_pass() {
     script="${rest%%:*}"
     arg="${rest#*:}"
     [ "$arg" = "$rest" ] && arg=""
+
+    # Launch-boundary enforcement (EM-OPS-002-R2 §1): never restart a
+    # service the manifest refuses, even if it is listed in the fleet.
+    if ! manifest_check "$name" >/dev/null 2>&1; then
+      echo "[$(date -Iseconds)] REFUSED: $name — launch not authorized by the service manifest; not restarted"
+      continue
+    fi
 
     if daemon_alive "$name"; then
       continue

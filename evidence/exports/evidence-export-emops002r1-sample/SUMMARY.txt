@@ -1,9 +1,10 @@
 Evidence export complete (schema edge.evidence.v1)
-  export id : evidence-20261207T162650Z-fb60901c
+  export id : evidence-20261208T065611Z-5bd0e4e2
   out dir   : evidence/exports/evidence-export-emops002r1-sample
   source khope-defi: 27 exported (0 gaps, 0 duplicates, 0 malformed) span 2026-10-13T12:27:57Z .. 2026-10-15T16:10:45Z
-  source khope-cadence: 19 exported (1 gaps, 0 duplicates, 0 malformed) span 2026-10-15T04:56:00Z .. 2026-10-15T16:10:44Z
-  source limusd: 67 exported (3 gaps, 5 duplicates, 0 malformed) span 2026-10-14T16:36:56Z .. 2026-10-20T17:41:17Z
-  totals    : 113 records, complete=true
+  source khope-cadence: 19 exported (1 gaps, 0 duplicates, 0 malformed) span 2026-10-15T04:56:00Z .. 2026-10-15T16:10:44Z [cadence 30m]
+  source limusd: 67 exported (3 gaps, 5 duplicates, 0 malformed) span 2026-10-14T16:36:56Z .. 2026-10-20T17:41:17Z [cadence 10m]
+  totals    : 113 records; exportIntegrityVerified=true
+  coverage  : 2 source(s) with gaps, 1 with duplicates, 0 malformed (source completeness, separate from integrity)
   manifest  : evidence/exports/evidence-export-emops002r1-sample/manifest.json (SHA-256 verified on write)
 Bundle: evidence/exports/evidence-export-emops002r1-sample.tar.gz

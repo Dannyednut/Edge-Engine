@@ -3,15 +3,25 @@
  * All notifications go through a capturing MOCK alerter; no network.
  */
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   OpsHealthStore, crashLoopStatus, sourceFreshness, dataSourceDegraded,
   type ServiceHealth,
 } from '../src/lib/ops-health.js';
 import { severityForEvent, buildOpsAlert, evaluateServiceHealth, evaluateHealthState } from '../src/lib/ops-alerts.js';
+import { getManifestEntry } from '../src/lib/service-manifest.js';
 import type { Alert } from '@edge/types';
+
+const ROOT = resolve(fileURLToPath(import.meta.url), '../../../..');
+const TSX = join(ROOT, 'node_modules/.bin/tsx');
+const OPS_HEALTH_REPORT = join(ROOT, 'packages/scanner/src/runners/ops-health-report.ts');
+const OPS_HEALTH_RECORD = join(ROOT, 'packages/scanner/src/runners/ops-health-record.ts');
+const DAEMON_WORKER = join(ROOT, 'scripts-explore/daemon-worker.sh');
+const STUB_EXIT0 = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-exit0.sh');
 
 let tmp: string;
 function newTmp(): string {
@@ -155,6 +165,113 @@ describe('EM-OPS-002-R1 §5 operational health', () => {
     for (const banned of ['realizedPnl', 'winRate', 'roi', 'ROI', 'realized_usd', 'startingCapital']) {
       expect(serialized.includes(banned)).toBe(false);
     }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── EM-OPS-002-R2 §3 — health wired to real daemon cycles ─────────────
+
+  it('H9 ingestCyclesFile folds daemon-worker.sh cycle records into last-success/last-error', () => {
+    const dir = newTmp();
+    const store = new OpsHealthStore(join(dir, 'ops-health.json'));
+    store.ingestCyclesFile('all-runner', [
+      '{"ts":"2026-12-08T05:00:00Z","ok":true,"exit":0}',
+      '{"ts":"2026-12-08T05:01:00Z","ok":false,"exit":7}',
+      'not-json',
+      '{"ts":"2026-12-08T05:02:00Z","ok":false,"exit":1}',
+    ].join('\n'));
+    const s = store.snapshot().services['all-runner'];
+    expect(s.successCount).toBe(1);
+    expect(s.failureCount).toBe(2);
+    expect(s.consecutiveFailures).toBe(2);
+    expect(s.lastSuccessTs).toBe('2026-12-08T05:00:00Z');
+    expect(s.lastFailureTs).toBe('2026-12-08T05:02:00Z');
+    expect(s.lastError).toContain('exit code 1');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H10 evaluateServiceHealth raises data-source-degraded (direct + inferred from cycle failures)', () => {
+    // Direct: a recorded source that is stale.
+    const s = H('all-runner');
+    s.consecutiveFailures = 2;
+    s.lastError = 'VOOI 503';
+    s.dataSources['vooi'] = { lastOkTs: minAgo(120), lastFailTs: minAgo(2), consecutiveFailures: 3, lastError: '503' };
+    const declared = getManifestEntry('all-runner')?.dataSources ?? [];
+    expect(declared).toContain('sharpe');
+    const findings = evaluateServiceHealth(s, Date.now(), declared, 30);
+    const kinds = findings.map((f) => f.event.kind);
+    expect(kinds).toContain('cycle-failure');
+    expect(kinds).toContain('data-source-degraded');
+    // Direct finding names the recorded stale source.
+    expect(findings.some((f) => f.event.kind === 'data-source-degraded' && f.event.detail.includes('vooi'))).toBe(true);
+    // Inferred finding names the declared-but-unrecorded sources (sharpe etc.).
+    expect(findings.some((f) => f.event.kind === 'data-source-degraded' && f.event.detail.includes('inferred') && f.event.detail.includes('sharpe'))).toBe(true);
+    // Operational findings are never opportunity/info.
+    expect(findings.every((f) => f.severity === 'warning' || f.severity === 'critical')).toBe(true);
+  });
+
+  it('H11 ops-health-report ingests run/<name>.cycles, persists state, and raises a data-source-degraded finding', () => {
+    const dir = newTmp();
+    const runDir = join(dir, 'run');
+    mkdirSync(runDir, { recursive: true });
+    // A real cycle record as daemon-worker.sh would append it.
+    writeFileSync(join(runDir, 'all-runner.cycles'), '{"ts":"2026-12-08T05:00:00Z","ok":false,"exit":1}\n');
+    const statePath = join(dir, 'ops-health.json');
+    const r = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--run-dir', runDir, '--json'], { encoding: 'utf8', timeout: 20000 });
+    expect(r.status, `report failed: ${r.stderr}`).toBe(0);
+    const out = JSON.parse(r.stdout);
+    const svc = out.snapshot.services['all-runner'];
+    expect(svc.failureCount).toBe(1);
+    expect(svc.lastError).toContain('exit code 1');
+    // State file was persisted (not just an in-memory snapshot).
+    expect(existsSync(statePath)).toBe(true);
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(persisted.services['all-runner'].failureCount).toBe(1);
+    // A data-source-degraded finding was raised (inferred from the cycle
+    // failure + all-runner's manifest-declared sources).
+    expect(out.findings.some((f: { event: { kind: string } }) => f.event.kind === 'data-source-degraded')).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H12 ops-health-record CLI writes data-source and termination events (atomic, reloadable)', () => {
+    const dir = newTmp();
+    const statePath = join(dir, 'ops-health.json');
+    const run = (a: string[]) => spawnSync(TSX, [OPS_HEALTH_RECORD, ...a], { encoding: 'utf8', timeout: 20000, env: { ...process.env } });
+    expect(run(['--service', 'khype-timeseries', '--event', 'data-source', '--source', 'defillama', '--status', 'ok', '--state', statePath, '--ts', '2026-12-08T05:00:00Z']).status).toBe(0);
+    expect(run(['--service', 'khype-timeseries', '--event', 'data-source', '--source', 'defillama', '--status', 'error', '--error', 'timeout', '--state', statePath, '--ts', '2026-12-08T05:01:00Z']).status).toBe(0);
+    expect(run(['--service', 'command-handler', '--event', 'termination', '--note', 'sigkill observed', '--state', statePath]).status).toBe(0);
+    const store = OpsHealthStore.load(statePath);
+    const kh = store.snapshot().services['khype-timeseries'];
+    expect(kh.dataSources['defillama'].consecutiveFailures).toBe(1);
+    expect(kh.dataSources['defillama'].lastError).toBe('timeout');
+    const ch = store.snapshot().services['command-handler'];
+    expect(ch.unexpectedTermination.detected).toBe(true);
+    expect(ch.unexpectedTermination.note).toBe('sigkill observed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H13 daemon-worker.sh appends a real cycle record on each child exit (loop-boundary wiring)', () => {
+    const dir = newTmp();
+    const runDir = join(dir, 'run');
+    const logDir = join(dir, 'logs');
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+    const envv = { ...process.env, EDGE_RUN_DIR: runDir, EDGE_LOG_DIR: logDir, EDGE_MANIFEST_ENFORCE: '0' };
+    // The stub exits 0 on its first cycle → the worker records one successful
+    // cycle and stops (clean exit, no restart).
+    const r = spawnSync('bash', [DAEMON_WORKER, 't-cycle', STUB_EXIT0], { env: envv, encoding: 'utf8', timeout: 20000 });
+    expect(r.status, `worker failed: ${r.stderr}\n${r.stdout}`).toBe(0);
+    const cyclesPath = join(runDir, 't-cycle.cycles');
+    expect(existsSync(cyclesPath)).toBe(true);
+    const rec = JSON.parse(readFileSync(cyclesPath, 'utf8').trim());
+    expect(rec.ok).toBe(true);
+    expect(rec.exit).toBe(0);
+    expect(rec.ts).toBeTruthy();
+    // The report folds the real cycle record into health state.
+    const statePath = join(dir, 'ops-health.json');
+    const rep = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--run-dir', runDir, '--json'], { encoding: 'utf8', timeout: 20000 });
+    expect(rep.status).toBe(0);
+    const out = JSON.parse(rep.stdout);
+    expect(out.snapshot.services['t-cycle'].successCount).toBe(1);
     rmSync(dir, { recursive: true, force: true });
   });
 });

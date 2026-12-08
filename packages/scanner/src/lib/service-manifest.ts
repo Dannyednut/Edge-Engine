@@ -50,6 +50,8 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   S({ id: 'alerts-read-inbox', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'pnpm --filter @edge/alerts read-inbox', notes: 'Reads /tmp/telegram-inbox.jsonl; must not run concurrently with command-handler.' }),
   S({ id: 'evidence-export', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/evidence-export.ts --source id=path', notes: 'EM-OPS-002-R1 §4: reads local evidence files, writes verified export. No network.' }),
   S({ id: 'ops-health-report', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-report.ts', notes: 'EM-OPS-002-R1 §5: one-shot operational health digest; reads data/ops-health.json + run/*.restarts. --notify sends warning/critical via TelegramAlerter (operator-invoked; never opportunity-severity).' }),
+  S({ id: 'service-manifest-check', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/service-manifest-check.ts <id>', notes: 'EM-OPS-002-R2 §1: launch-boundary policy CLI. Pure offline check (no network, no daemon start); invoked by manifest-gate.sh from daemonctl/launch-all/daemon-supervisor.' }),
+  S({ id: 'ops-health-record', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-record.ts --service ID --event ...', notes: 'EM-OPS-002-R2 §3: CLI hook for runners to record data-source freshness / termination events into data/ops-health.json. Offline; atomic write. Cycle health is wired universally via run/<name>.cycles from daemon-worker.sh.' }),
   S({ id: 'strategy-configs', serviceClass: 'offline-only', kind: 'library', requiredEnv: [], notes: 'Library (strategy config loader), not launchable.' }),
   S({ id: 'execution-simulator', serviceClass: 'offline-only', kind: 'library', requiredEnv: [], notes: 'Library (offline simulator), not launchable.' }),
 
@@ -74,10 +76,14 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   // ── 3. messaging-command ──────────────────────────────────────────
   S({ id: 'telegram-listener', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], dataSources: ['telegram'], startCommand: 'pnpm --filter @edge/alerts listen' }),
   S({ id: 'command-handler', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: [], dataSources: ['telegram', 'hyperliquid-info', 'hyperevm-rpc', 'vooi'], startCommand: 'pnpm --filter @edge/scanner start:commands -- --loop', notes: 'Consumes /tmp/telegram-inbox.jsonl written by telegram-listener; start listener first.' }),
-  S({ id: 'alerts-test', serviceClass: 'messaging-command', kind: 'cli', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], startCommand: 'pnpm --filter @edge/alerts test', notes: 'Sends one test message; use with care outside test mocks.' }),
+  S({ id: 'alerts-test', serviceClass: 'messaging-command', kind: 'cli', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], requiredAuthScopes: ['messaging:test-send'], excludedFromFreshStart: true, exclusionReason: 'Sends an outbound Telegram message; presence of Telegram credentials alone does NOT authorize an outbound send (EM-OPS-002-R2 §1). Requires explicit messaging:test-send scope; not in the fresh-start autorun profile.', startCommand: 'pnpm --filter @edge/alerts test', notes: 'Sends one test message; use with care outside test mocks. External messaging/write capability is separated from read-only operation: this service is never auto-started and is refused by the launch gate unless the messaging:test-send scope is explicitly granted.' }),
 
   // ── 4. paper-only ─────────────────────────────────────────────────
-  S({ id: '(no shipped paper-trading service)', serviceClass: 'paper-only', kind: 'library', requiredEnv: [], notes: 'No paper-trading service ships in packages/. The scripts-explore/paper-trader.mts blob is research scratch; its accounting is NOT independently supportable (EM-OPS-002-R1 §7). Do not wire it into operational health surfaces.' }),
+  // No paper-trading service ships in packages/. The scripts-explore
+  // paper-trader.mts blob is research scratch; it is classified explicitly
+  // (not left "unknown") so the launch gate refuses it for a concrete
+  // reason, and it is excluded from the general fleet (EM-OPS-002-R2 §1).
+  S({ id: 'paper-trader', serviceClass: 'paper-only', kind: 'daemon', requiredEnv: [], excludedFromFreshStart: true, exclusionReason: 'paper-only research scratch (scripts-explore/paper-trader.mts); accounting not independently supportable (EM-OPS-002-R1 §7). Removed from the general fleet (EM-OPS-002-R2 §1); not wired to operational health surfaces.' }),
 
   // ── 5. restricted-execution ───────────────────────────────────────
   S({ id: 'euler-lending-executor', serviceClass: 'restricted-execution', kind: 'daemon', requiredEnv: ['AGENT_HYPE_PRIVKEY'], requiredAuthScopes: ['entrypoint:execute'], startCommand: 'tsx packages/scanner/src/runners/euler-lending-executor.ts', notes: 'Submits Euler transactions. Requires explicit authorization scope; default dryRun.' }),
@@ -108,8 +114,7 @@ export function freshStartProfile(): ServiceEntry[] {
   return SERVICE_MANIFEST.filter((s) =>
     FRESH_START_CLASSES.includes(s.serviceClass) &&
     s.kind !== 'library' &&
-    !s.excludedFromFreshStart &&
-    !s.id.startsWith('(no shipped'),
+    !s.excludedFromFreshStart,
   );
 }
 
@@ -137,8 +142,29 @@ export class LaunchNotAuthorizedError extends Error {
  * launchable through this gate.
  */
 export function assertLaunchAllowed(id: string, auth: LaunchAuthorization): void {
+  const verdict = evaluateLaunch(id, auth);
+  if (!verdict.allowed) throw new LaunchNotAuthorizedError(id, verdict.reasons);
+}
+
+/**
+ * Non-throwing launch verdict. Used by the launch-boundary CLI
+ * (runners/service-manifest-check.ts) so the shell launcher/control path can
+ * enforce the service policy without wrapping node in try/catch.
+ *
+ * `allowed` is true ONLY when the service is classified AND every gate passes:
+ * not disabled/suppressed, not excluded from the fresh-start profile, every
+ * required authorization scope granted, and every required env present.
+ */
+export interface LaunchVerdict {
+  allowed: boolean;
+  serviceId: string;
+  serviceClass: ServiceClass | 'unclassified';
+  reasons: string[];
+}
+
+export function evaluateLaunch(id: string, auth: LaunchAuthorization): LaunchVerdict {
   const entry = getManifestEntry(id);
-  if (!entry) throw new LaunchNotAuthorizedError(id, ['unknown service — not present in the safe service manifest']);
+  if (!entry) return { allowed: false, serviceId: id, serviceClass: 'unclassified', reasons: ['unknown service — not present in the safe service manifest'] };
   const reasons: string[] = [];
 
   if (entry.serviceClass === 'disabled-suppressed') {
@@ -147,15 +173,24 @@ export function assertLaunchAllowed(id: string, auth: LaunchAuthorization): void
   if (entry.excludedFromFreshStart) {
     reasons.push(`excluded from fresh-start profile (${entry.exclusionReason ?? 'policy'})`);
   }
+  if (entry.serviceClass === 'paper-only') {
+    reasons.push('paper-only service — not authorized in the general launch profile');
+  }
   if (entry.serviceClass === 'restricted-execution') {
     const missing = (entry.requiredAuthScopes ?? []).filter((sc) => !auth.scopes.includes(sc));
     if (missing.length > 0) {
       reasons.push(`missing explicit authorization scope(s): ${missing.join(', ')} — absence of signer keys does not authorize this service`);
     }
   }
+  // messaging-command services that declare outbound-write scopes (e.g.
+  // messaging:test-send) require those scopes even when their env is present.
+  const missingMsgScopes = (entry.requiredAuthScopes ?? []).filter((sc) => !auth.scopes.includes(sc));
+  if (entry.serviceClass !== 'restricted-execution' && missingMsgScopes.length > 0) {
+    reasons.push(`missing explicit authorization scope(s): ${missingMsgScopes.join(', ')} — presence of credentials alone does not authorize this outbound capability`);
+  }
   const missingEnv = entry.requiredEnv.filter((k) => !auth.hasEnv(k));
   if (missingEnv.length > 0) {
     reasons.push(`missing required env: ${missingEnv.join(', ')}`);
   }
-  if (reasons.length > 0) throw new LaunchNotAuthorizedError(id, reasons);
+  return { allowed: reasons.length === 0, serviceId: id, serviceClass: entry.serviceClass, reasons };
 }

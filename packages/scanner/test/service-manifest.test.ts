@@ -6,13 +6,16 @@
 import { describe, it, expect } from 'vitest';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   SERVICE_MANIFEST, getManifestEntry, freshStartProfile,
-  assertLaunchAllowed, LaunchNotAuthorizedError,
+  assertLaunchAllowed, evaluateLaunch, LaunchNotAuthorizedError,
 } from '../src/lib/service-manifest.js';
 
 const CWD_ROOT = process.cwd().endsWith('/packages/scanner') ? join(process.cwd(), '../..') : process.cwd();
 const runnersDir = join(CWD_ROOT, 'packages/scanner/src/runners');
+const TSX = join(CWD_ROOT, 'node_modules/.bin/tsx');
+const MANIFEST_CHECK = join(CWD_ROOT, 'packages/scanner/src/runners/service-manifest-check.ts');
 
 function noEnv(): (k: string) => boolean {
   return () => false;
@@ -41,6 +44,8 @@ describe('EM-OPS-002-R1 §6 safe service manifest', () => {
     const profile = freshStartProfile().map((s) => s.id);
     expect(profile).not.toContain('khype-cadence-sampler'); // EI-S008 exclusion
     expect(profile).not.toContain('khype-carry-executor');  // kHYPE suppression
+    expect(profile).not.toContain('paper-trader');          // paper-only, removed from fleet (R2 §1)
+    expect(profile).not.toContain('alerts-test');           // outbound messaging, not auto-started (R2 §1)
     for (const id of profile) {
       const e = getManifestEntry(id)!;
       expect(['offline-only', 'external-read-only', 'messaging-command']).toContain(e.serviceClass);
@@ -118,5 +123,83 @@ describe('EM-OPS-002-R1 §6 safe service manifest', () => {
     const restricted = getManifestEntry('funding-combined-runner@auto-execute')!;
     expect(restricted.serviceClass).toBe('restricted-execution');
     expect(restricted.requiredAuthScopes).toContain('vooi:place-arbitrage-order');
+  });
+
+  // ── EM-OPS-002-R2 §1 — launch-boundary enforcement ────────────────────
+
+  it('M11 alerts-test: credentials alone do not authorize an outbound send (R2 §1)', () => {
+    const entry = getManifestEntry('alerts-test')!;
+    expect(entry.excludedFromFreshStart).toBe(true);
+    expect(entry.requiredAuthScopes).toContain('messaging:test-send');
+    // Credentials present, no explicit scope → refused.
+    const credsOnly = { scopes: [], hasEnv: (k: string) => k === 'TELEGRAM_BOT_TOKEN' || k === 'TELEGRAM_CHAT_ID' };
+    let err: LaunchNotAuthorizedError | null = null;
+    try { assertLaunchAllowed('alerts-test', credsOnly); } catch (e) { err = e as LaunchNotAuthorizedError; }
+    expect(err).not.toBeNull();
+    expect(err!.message).toContain('messaging:test-send');
+    expect(err!.message).toContain('does not authorize');
+    // Even with the explicit scope AND creds, alerts-test is still refused by
+    // the daemon launch gate: it is not a managed daemon (one-shot test send,
+    // excluded from fresh-start). An operator uses the direct pnpm command.
+    const scopeAndCreds = { scopes: ['messaging:test-send'], hasEnv: (k: string) => k === 'TELEGRAM_BOT_TOKEN' || k === 'TELEGRAM_CHAT_ID' };
+    let err2: LaunchNotAuthorizedError | null = null;
+    try { assertLaunchAllowed('alerts-test', scopeAndCreds); } catch (e) { err2 = e as LaunchNotAuthorizedError; }
+    expect(err2).not.toBeNull();
+    expect(err2!.message).toContain('excluded from fresh-start');
+    expect(freshStartProfile().map((s) => s.id)).not.toContain('alerts-test');
+  });
+
+  it('M12 paper-trader is paper-only and refused by the launch gate (R2 §1)', () => {
+    const entry = getManifestEntry('paper-trader')!;
+    expect(entry.serviceClass).toBe('paper-only');
+    expect(entry.excludedFromFreshStart).toBe(true);
+    expect(() => assertLaunchAllowed('paper-trader', { scopes: [], hasEnv: noEnv() })).toThrow(LaunchNotAuthorizedError);
+    let err: LaunchNotAuthorizedError | null = null;
+    try { assertLaunchAllowed('paper-trader', { scopes: [], hasEnv: () => true }); } catch (e) { err = e as LaunchNotAuthorizedError; }
+    expect(err!.message).toContain('paper-only');
+    expect(freshStartProfile().map((s) => s.id)).not.toContain('paper-trader');
+  });
+
+  it('B1 service-manifest-check CLI enforces the gate at the launch boundary', () => {
+    const check = (id: string, args: string[] = []): { status: number | null; stdout: string } => {
+      const r = spawnSync(TSX, [MANIFEST_CHECK, id, ...args, '--json'], { encoding: 'utf8', timeout: 20000 });
+      return { status: r.status, stdout: r.stdout.trim() };
+    };
+    const refused = (id: string, args: string[] = []) => {
+      const r = check(id, args);
+      expect(r.status).toBe(1);
+      const v = JSON.parse(r.stdout);
+      expect(v.allowed).toBe(false);
+      return v;
+    };
+    // paper-trader: paper-only → refused
+    expect(refused('paper-trader').serviceClass).toBe('paper-only');
+    // alerts-test: creds present, no scope → refused for the messaging scope
+    const at = refused('alerts-test', ['--has-env', 'TELEGRAM_BOT_TOKEN', '--has-env', 'TELEGRAM_CHAT_ID']);
+    expect(JSON.stringify(at.reasons)).toContain('messaging:test-send');
+    // alerts-test even WITH scope+creds → still refused (excluded from fresh-start)
+    expect(refused('alerts-test', ['--scope', 'messaging:test-send', '--has-env', 'TELEGRAM_BOT_TOKEN', '--has-env', 'TELEGRAM_CHAT_ID']).reasons.join(' ')).toContain('fresh-start');
+    // khype-carry-executor: disabled-suppressed → refused
+    expect(refused('khype-carry-executor').serviceClass).toBe('disabled-suppressed');
+    // euler-lending-executor: restricted, signer env present but no scope → refused
+    expect(refused('euler-lending-executor', ['--has-env', 'AGENT_HYPE_PRIVKEY']).reasons.join(' ')).toContain('entrypoint:execute');
+    // unknown service → refused (unclassified)
+    expect(refused('totally-unknown-service').serviceClass).toBe('unclassified');
+    // offline service with no env/scope → allowed
+    const off = check('evidence-export');
+    expect(off.status).toBe(0);
+    expect(JSON.parse(off.stdout).allowed).toBe(true);
+    // telegram-listener needs creds; without them → refused (missing env)
+    expect(refused('telegram-listener').reasons.join(' ')).toContain('TELEGRAM');
+  });
+
+  it('B2 evaluateLaunch is a pure non-throwing verdict (used by the boundary CLI)', () => {
+    const v = evaluateLaunch('evidence-export', { scopes: [], hasEnv: noEnv() });
+    expect(v.allowed).toBe(true);
+    expect(v.serviceClass).toBe('offline-only');
+    expect(v.reasons).toEqual([]);
+    const bad = evaluateLaunch('paper-trader', { scopes: [], hasEnv: () => true });
+    expect(bad.allowed).toBe(false);
+    expect(bad.reasons.some((r) => r.includes('paper-only'))).toBe(true);
   });
 });
