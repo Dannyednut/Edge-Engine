@@ -29,15 +29,45 @@ failure can never break a scan).
 ## Idempotence (R3 §2)
 
 `ops-health-report` persists per-service line cursors (`ingestion` block of
-`data/ops-health.json`) for both `.cycles` and `.restarts`. Only lines beyond
-the cursor are folded in, so re-running the report against unchanged files
-changes no counter, timestamp or finding. Blank/malformed/partial lines are
-skipped safely and never re-read; original event timestamps are preserved
-verbatim.
+`data/ops-health.json`) for both `.cycles` and `.restarts`, and an
+`eventCursors` block for the runner event log. Only lines beyond the cursor
+are folded in, so re-running the report against unchanged files changes no
+counter, timestamp or finding. Blank/malformed/partial lines are skipped
+safely and never re-read; original event timestamps are preserved verbatim.
+
+## Concurrency (R3-R2 §4)
+
+Four independent runner processes record health. The writer path is
+**append-only**: `recordWorkCycle` / `recordSourceResult` /
+`recordUnexpectedTermination` append ONE JSON line per event to
+`data/ops-health-events/<serviceId>.jsonl` (one `write()` call per event —
+line-atomic under concurrency) and never touch the shared state file.
+`ops-health-report` is the **single writer** of `data/ops-health.json`: it
+folds appended events in idempotently (persisted line cursor) and saves
+atomically with a unique tmp name + rename. A lost update between two
+concurrent report runs is re-derived from the event log on the next run —
+nothing is lost permanently. The deterministic regression is H20 (four
+concurrent writer processes + two concurrent report runs → exact counts, no
+losses, no duplicates).
+
+## Launch authorization (R3-R2 §2/§3)
+
+The deployed gate's policy evaluator is FIXED (repo tsx +
+`service-manifest-check.ts`) — no environment variable can replace, disable
+or repoint it; the gate fails closed when the evaluator is missing. Every
+launch entry point passes the caller-supplied SCRIPT to the evaluator, which
+enforces SCRIPT BINDING: an allowed service ID paired with any script other
+than the entry's canonical script is refused (and the verdict names the
+owning service when the script belongs to another manifest entry). The
+process-integrity tests isolate via a sandbox COPY of scripts-explore whose
+evaluator assignment is substituted with a runtime-generated stub (mode 0755,
+created in the tmp dir) — nothing allow-all is committed, and the deployed
+gate has no override seam.
 
 ## CLI
 
 `ops-health-record.ts` shares ONE implementation (`lib/ops-health-cycle.ts`)
 with the wired runner call sites — the operator entry point cannot drift from
-what runners actually call. Events: `work-cycle`, `cycle` (process
-dimension), `data-source`, `termination`.
+what runners actually call. Events: `work-cycle`, `data-source`,
+`termination` (all appended to the event log; process-lifecycle cycles come
+from daemon-worker.sh's `run/<name>.cycles`, not the CLI).

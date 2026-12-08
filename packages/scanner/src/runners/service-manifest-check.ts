@@ -10,8 +10,16 @@
  * line so the fleet never starts a service the manifest does not authorize.
  *
  * Usage:
- *   tsx packages/scanner/src/runners/service-manifest-check.ts <serviceId>
+ *   tsx packages/scanner/src/runners/service-manifest-check.ts <serviceId> [script]
  *      [--scope SCOPE]... [--has-env KEY]... [--json]
+ *
+ * The second positional argument is the script the caller intends to launch
+ * (every shell launch entry point passes it). When present, the verdict also
+ * enforces SCRIPT BINDING (EM-OPS-002-R3-R2 §3): the script must match the
+ * entry's canonical script, so an allowed service ID paired with any other
+ * script — including one whose own manifest identity is paper-only,
+ * restricted or suppressed — is refused. Without the argument the check is
+ * ID-only (operator queries, B1-style CLI use).
  *
  * Authorization model (the launch profile is fresh-start / general):
  *   - scopes: ONLY those passed explicitly via --scope. The launcher itself
@@ -38,11 +46,15 @@ function main(): void {
     process.exit(2);
   }
   const rest = args.slice(1);
+  // Second positional: the script the caller intends to launch. May be an
+  // absolute path, repo-root-relative (the fleet convention), or cwd-relative.
+  const script = rest.length > 0 && !rest[0].startsWith('--') ? rest[0] : undefined;
   const asJson = rest.includes('--json');
 
   const scopes: string[] = [];
   const hasEnvKeys = new Set<string>();
-  for (let i = 0; i < rest.length; i++) {
+  // Start the flag walk PAST the consumed positional script (if any).
+  for (let i = script !== undefined ? 1 : 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === '--scope') {
       const v = rest[++i];
@@ -69,7 +81,7 @@ function main(): void {
     : (k) => process.env[k] !== undefined && process.env[k] !== '';
 
   const auth: LaunchAuthorization = { scopes, hasEnv };
-  const verdict = evaluateLaunch(serviceId, auth);
+  const verdict = evaluateLaunch(serviceId, auth, script);
 
   if (asJson) {
     console.log(JSON.stringify(verdict));

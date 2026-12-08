@@ -1,29 +1,33 @@
 /**
  * ops-health-report.ts — one-shot operational health snapshot CLI.
- * (EM-OPS-002-R1 §5; R2 §3 + R3 §2/§3.)
+ * (EM-OPS-002-R1 §5; R2 §3 + R3 §2/§3; R3-R2 §4.)
  *
  * Loads data/ops-health.json (if present), IDEMPOTENTLY ingests
  * daemon-worker records from run/*.restarts and run/*.cycles (persisted
- * line cursors — re-running never re-counts historical records), evaluates
- * the §5 rules across three separated dimensions — process lifecycle, work
- * cycles (runner-recorded), data sources (direct or inferred) — and prints
- * a digest that contains ONLY operational state. No strategy profitability,
+ * line cursors — re-running never re-counts historical records) and the
+ * append-only runner event log data/ops-health-events/<id>.jsonl (the
+ * report is the single writer of the state file), evaluates the §5 rules
+ * across three separated dimensions — process lifecycle, work cycles
+ * (runner-recorded), data sources (direct or inferred) — and prints a
+ * digest that contains ONLY operational state. No strategy profitability,
  * no paper-trading ROI (see docs/pnl-db-semantics-audit.md for why).
  * Uninstrumented dimensions are marked UNINSTRUMENTED, never shown healthy.
  *
  * Flags:
- *   --state PATH    ops-health state file (default data/ops-health.json)
- *   --run-dir PATH  worker record directory (default run/)
- *   --notify        send warning/critical findings via TelegramAlerter
- *                   using TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID. Default is
- *                   OFF; tests use a capturing mock, never live sends.
- *   --json          print the machine-readable snapshot + findings
+ *   --state PATH       ops-health state file (default data/ops-health.json)
+ *   --run-dir PATH     worker record directory (default run/)
+ *   --events-dir PATH  runner event-log directory (default data/ops-health-events)
+ *   --notify           send warning/critical findings via TelegramAlerter
+ *                      using TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID. Default is
+ *                      OFF; tests use a capturing mock, never live sends.
+ *   --json             print the machine-readable snapshot + findings
  */
-import { OpsHealthStore, crashLoopStatus, sourceFreshness, type ServiceHealth } from '../lib/ops-health.js';
-import { evaluateHealthState, buildOpsAlert } from '../lib/ops-alerts.js';
-import { SERVICE_MANIFEST, getManifestEntry } from '../lib/service-manifest.js';
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { OpsHealthStore, crashLoopStatus, sourceFreshness, type ServiceHealth } from '../lib/ops-health.js';
+import { ingestHealthEvents } from '../lib/ops-health-events.js';
+import { evaluateHealthState, buildOpsAlert } from '../lib/ops-alerts.js';
+import { getManifestEntry, SERVICE_MANIFEST } from '../lib/service-manifest.js';
 
 function argValue(name: string, args: string[]): string | undefined {
   const i = args.indexOf(name);
@@ -119,13 +123,18 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const statePath = argValue('--state', args) ?? 'data/ops-health.json';
   const runDir = argValue('--run-dir', args) ?? 'run';
+  const eventsDir = argValue('--events-dir', args) ?? 'data/ops-health-events';
   const doNotify = args.includes('--notify');
   const asJson = args.includes('--json');
 
   const store = OpsHealthStore.load(statePath);
   const ingestedRestarts = ingestWorkerRestarts(store, runDir);
   const ingestedCycles = ingestWorkerCycles(store, runDir);
-  // Persist the folded-in cycle/restart records so a later report (or a
+  // Runner-side health events (EM-OPS-002-R3-R2 §4): runners APPEND to
+  // data/ops-health-events/<id>.jsonl; this report is the single writer of
+  // the state file and folds the appended events in idempotently.
+  const ingestedEvents = ingestHealthEvents(store, eventsDir);
+  // Persist the folded-in cycle/restart/event records so a later report (or a
   // Supervisor-side read of data/ops-health.json) sees real per-service
   // last-success/last-error state, not an empty file (EM-OPS-002-R2 §3).
   store.save();
@@ -140,12 +149,12 @@ async function main(): Promise<void> {
   const suppressed = SERVICE_MANIFEST.filter((s) => s.serviceClass === 'disabled-suppressed');
 
   if (asJson) {
-    console.log(JSON.stringify({ snapshot, findings, suppressed: suppressed.map((s) => s.id), ingestedCycles: ingestedCycles, ingestedRestarts }, null, 2));
+    console.log(JSON.stringify({ snapshot, findings, suppressed: suppressed.map((s) => s.id), ingestedCycles: ingestedCycles, ingestedRestarts, ingestedEvents }, null, 2));
   } else {
     const lines: string[] = [];
     lines.push('=== Operational Health Digest (EM-OPS-002-R1 §5 / R2 §3) ===');
     const cycleLine = ingestedCycles.length ? `; cycles ingested for: ${ingestedCycles.join(', ')}` : '';
-    lines.push(`state file: ${statePath}; worker restarts ingested for: ${ingestedRestarts.length ? ingestedRestarts.join(', ') : '(none)'}${cycleLine}`);
+    lines.push(`state file: ${statePath}; worker restarts ingested for: ${ingestedRestarts.length ? ingestedRestarts.join(', ') : '(none)'}${cycleLine}; runner events folded: ${ingestedEvents}`);
     lines.push('');
     const services = Object.values(snapshot.services);
     if (services.length === 0) {

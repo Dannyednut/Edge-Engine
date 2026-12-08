@@ -6,23 +6,24 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   OpsHealthStore, crashLoopStatus, sourceFreshness, dataSourceDegraded,
   type ServiceHealth,
 } from '../src/lib/ops-health.js';
+import { appendHealthEvent, ingestEventsContent } from '../src/lib/ops-health-events.js';
+import { recordWorkCycle, recordSourceResult } from '../src/lib/ops-health-cycle.js';
 import { severityForEvent, buildOpsAlert, evaluateServiceHealth, evaluateHealthState } from '../src/lib/ops-alerts.js';
 import { getManifestEntry } from '../src/lib/service-manifest.js';
+import { makeManifestSandbox } from './helpers/manifest-sandbox.js';
 import type { Alert } from '@edge/types';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '../../../..');
 const TSX = join(ROOT, 'node_modules/.bin/tsx');
 const OPS_HEALTH_REPORT = join(ROOT, 'packages/scanner/src/runners/ops-health-report.ts');
 const OPS_HEALTH_RECORD = join(ROOT, 'packages/scanner/src/runners/ops-health-record.ts');
-const DAEMON_WORKER = join(ROOT, 'scripts-explore/daemon-worker.sh');
 const STUB_EXIT0 = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-exit0.sh');
-const STUB_CHECKER = join(ROOT, 'packages/scanner/test/fixtures/stub-manifest-check-allow-all.sh');
 
 let tmp: string;
 function newTmp(): string {
@@ -233,36 +234,40 @@ describe('EM-OPS-002-R1 §5 operational health', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('H12 ops-health-record CLI writes data-source and termination events (atomic, reloadable)', () => {
+  it('H12 ops-health-record CLI APPENDS data-source and termination events (single-writer safe, foldable)', () => {
     const dir = newTmp();
-    const statePath = join(dir, 'ops-health.json');
+    const eventsDir = join(dir, 'ops-health-events');
     const run = (a: string[]) => spawnSync(TSX, [OPS_HEALTH_RECORD, ...a], { encoding: 'utf8', timeout: 20000, env: { ...process.env } });
-    expect(run(['--service', 'khype-timeseries', '--event', 'data-source', '--source', 'defillama', '--status', 'ok', '--state', statePath, '--ts', '2026-12-08T05:00:00Z']).status).toBe(0);
-    expect(run(['--service', 'khype-timeseries', '--event', 'data-source', '--source', 'defillama', '--status', 'error', '--error', 'timeout', '--state', statePath, '--ts', '2026-12-08T05:01:00Z']).status).toBe(0);
-    expect(run(['--service', 'command-handler', '--event', 'termination', '--note', 'sigkill observed', '--state', statePath]).status).toBe(0);
-    const store = OpsHealthStore.load(statePath);
-    const kh = store.snapshot().services['khype-timeseries'];
+    expect(run(['--service', 'khype-timeseries', '--event', 'data-source', '--source', 'defillama', '--status', 'ok', '--events-dir', eventsDir, '--ts', '2026-12-08T05:00:00Z']).status).toBe(0);
+    expect(run(['--service', 'khype-timeseries', '--event', 'data-source', '--source', 'defillama', '--status', 'error', '--error', 'timeout', '--events-dir', eventsDir, '--ts', '2026-12-08T05:01:00Z']).status).toBe(0);
+    expect(run(['--service', 'command-handler', '--event', 'termination', '--note', 'sigkill observed', '--events-dir', eventsDir]).status).toBe(0);
+    // Events were APPENDED (no shared-state write): the state path was never created.
+    const statePath = join(dir, 'ops-health.json');
+    expect(existsSync(statePath)).toBe(false);
+    // The report (single state writer) folds the appended events in. Its
+    // exit code reflects findings (the recorded termination is a critical),
+    // so accept the finding-driven exit codes here — the fold itself is
+    // what this test asserts.
+    const rep = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--events-dir', eventsDir, '--json'], { encoding: 'utf8', timeout: 20000 });
+    expect([0, 1]).toContain(rep.status);
+    const out = JSON.parse(rep.stdout);
+    const kh = out.snapshot.services['khype-timeseries'];
     expect(kh.dataSources['defillama'].consecutiveFailures).toBe(1);
     expect(kh.dataSources['defillama'].lastError).toBe('timeout');
-    const ch = store.snapshot().services['command-handler'];
+    expect(kh.dataSources['defillama'].lastOkTs).toBe('2026-12-08T05:00:00Z');
+    const ch = out.snapshot.services['command-handler'];
     expect(ch.unexpectedTermination.detected).toBe(true);
     expect(ch.unexpectedTermination.note).toBe('sigkill observed');
     rmSync(dir, { recursive: true, force: true });
   });
 
   it('H13 daemon-worker.sh appends a real cycle record on each child exit (loop-boundary wiring)', () => {
-    const dir = newTmp();
-    const runDir = join(dir, 'run');
-    const logDir = join(dir, 'logs');
-    mkdirSync(runDir, { recursive: true });
-    mkdirSync(logDir, { recursive: true });
-    // R3 §1: the production EDGE_MANIFEST_ENFORCE bypass is gone. The worker
-    // itself enforces the manifest, so this test INJECTS the test checker
-    // (t-cycle is intentionally not in the real manifest).
-    const envv = { ...process.env, EDGE_RUN_DIR: runDir, EDGE_LOG_DIR: logDir, EDGE_MANIFEST_CHECK_BIN: STUB_CHECKER };
-    // The stub exits 0 on its first cycle → the worker records one successful
-    // cycle and stops (clean exit, no restart).
-    const r = spawnSync('bash', [DAEMON_WORKER, 't-cycle', STUB_EXIT0], { env: envv, encoding: 'utf8', timeout: 20000 });
+    // R3-R2 §2: the deployed gate has no runtime override, so this test runs
+    // the sandbox COPY of the worker (its evaluator is the generated allow-all
+    // stub — t-cycle is intentionally not in the real manifest).
+    const sb = makeManifestSandbox('emops002-ops-');
+    const runDir = join(sb.root, 'run');
+    const r = spawnSync('bash', [sb.worker, 't-cycle', STUB_EXIT0], { env: sb.env(), encoding: 'utf8', timeout: 20000 });
     expect(r.status, `worker failed: ${r.stderr}\n${r.stdout}`).toBe(0);
     const cyclesPath = join(runDir, 't-cycle.cycles');
     expect(existsSync(cyclesPath)).toBe(true);
@@ -271,12 +276,12 @@ describe('EM-OPS-002-R1 §5 operational health', () => {
     expect(rec.exit).toBe(0);
     expect(rec.ts).toBeTruthy();
     // The report folds the real cycle record into health state.
-    const statePath = join(dir, 'ops-health.json');
+    const statePath = join(sb.root, 'ops-health.json');
     const rep = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--run-dir', runDir, '--json'], { encoding: 'utf8', timeout: 20000 });
     expect(rep.status).toBe(0);
     const out = JSON.parse(rep.stdout);
     expect(out.snapshot.services['t-cycle'].successCount).toBe(1);
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(sb.root, { recursive: true, force: true });
   });
 
   // ── EM-OPS-002-R3 §2 — idempotent ingestion ───────────────────────────
@@ -441,17 +446,106 @@ describe('EM-OPS-002-R1 §5 operational health', () => {
     expect(between(handler, 'async function main', 'main().catch')).toContain("recordWorkCycle('command-handler'");
   });
 
-  it('H19 CLI work-cycle event writes the work dimension (shared implementation with runners)', () => {
+  it('H19 CLI work-cycle event appends to the event log; the report folds it into the work dimension', () => {
     const dir = newTmp();
-    const statePath = join(dir, 'ops-health.json');
+    const eventsDir = join(dir, 'ops-health-events');
     const run = (a: string[]) => spawnSync(TSX, [OPS_HEALTH_RECORD, ...a], { encoding: 'utf8', timeout: 20000, env: { ...process.env } });
-    expect(run(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'ok', '--state', statePath, '--ts', '2026-12-08T06:00:00Z']).status).toBe(0);
-    expect(run(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'error', '--error', 'sub-scan timeout', '--state', statePath, '--ts', '2026-12-08T06:01:00Z']).status).toBe(0);
-    const s = OpsHealthStore.load(statePath).snapshot().services['all-runner'];
+    expect(run(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'ok', '--events-dir', eventsDir, '--ts', '2026-12-08T06:00:00Z']).status).toBe(0);
+    expect(run(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'error', '--error', 'sub-scan timeout', '--events-dir', eventsDir, '--ts', '2026-12-08T06:01:00Z']).status).toBe(0);
+    // The CLI appended events only — the state file did not exist beforehand;
+    // the report (single state writer) folds them in.
+    const statePath = join(dir, 'ops-health.json');
+    expect(existsSync(statePath)).toBe(false);
+    const rep = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--events-dir', eventsDir, '--json'], { encoding: 'utf8', timeout: 20000 });
+    expect(rep.status).toBe(0);
+    const s = JSON.parse(rep.stdout).snapshot.services['all-runner'];
     expect(s.workCycles.successCount).toBe(1);
     expect(s.workCycles.failureCount).toBe(1);
     expect(s.workCycles.lastError).toBe('sub-scan timeout');
     expect(s.failureCount).toBe(0); // process dimension untouched
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('H21 event ingestion is cursor-idempotent and preserves original timestamps', () => {
+    const dir = newTmp();
+    const statePath = join(dir, 'ops-health.json');
+    const eventsDir = join(dir, 'ops-health-events');
+    const eventsFile = join(eventsDir, 'all-runner.jsonl');
+    mkdirSync(eventsDir, { recursive: true });
+    writeFileSync(eventsFile, [
+      '{"ts":"2026-12-08T07:00:00Z","kind":"work-cycle","ok":true}',
+      '{"kind":"data-source","sourceId":"defillama","ok":false,"error":"timeout"}', // no ts → ingestion-time
+      'partial-line',
+      '{"ts":"2026-12-08T07:02:00Z","kind":"work-cycle","ok":false,"error":"boom"}',
+    ].join('\n') + '\n');
+    const store = OpsHealthStore.load(statePath);
+    expect(ingestEventsContent(store, 'all-runner', readFileSync(eventsFile, 'utf8'))).toBe(3);
+    store.save();
+    // Re-ingest the same content → nothing changes.
+    const store2 = OpsHealthStore.load(statePath);
+    expect(ingestEventsContent(store2, 'all-runner', readFileSync(eventsFile, 'utf8'))).toBe(0);
+    const s = store2.snapshot().services['all-runner'];
+    expect(s.workCycles.successCount).toBe(1);
+    expect(s.workCycles.failureCount).toBe(1);
+    expect(s.workCycles.lastFailureTs).toBe('2026-12-08T07:02:00Z'); // original ts preserved
+    expect(s.dataSources['defillama'].lastError).toBe('timeout');
+    // New events appended after the cursor are picked up exactly once.
+    appendHealthEvent('all-runner', { ts: '2026-12-08T07:03:00Z', kind: 'work-cycle', ok: true }, eventsDir);
+    const store3 = OpsHealthStore.load(statePath);
+    expect(ingestEventsContent(store3, 'all-runner', readFileSync(eventsFile, 'utf8'))).toBe(1);
+    expect(store3.snapshot().services['all-runner'].workCycles.successCount).toBe(2);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── EM-OPS-002-R3-R2 §4 — deterministic concurrent-writer regression ──
+
+  it('H20 concurrent runner writers and concurrent reports: exact counts, no losses, no duplicates', async () => {
+    const dir = newTmp();
+    const eventsDir = join(dir, 'ops-health-events');
+    const statePath = join(dir, 'ops-health.json');
+    // Four concurrent CLI writer processes, each appending a distinct event.
+    const writers: Array<Promise<number | null>> = [];
+    const spawnWriter = (a: string[]) => new Promise<number | null>((res) => {
+      const p = spawn(TSX, [OPS_HEALTH_RECORD, ...a, '--events-dir', eventsDir], { stdio: 'ignore' });
+      p.on('exit', (c) => res(c));
+      p.on('error', () => res(null));
+    });
+    writers.push(spawnWriter(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'ok', '--ts', '2026-12-08T08:00:01Z']));
+    writers.push(spawnWriter(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'error', '--error', 'w2', '--ts', '2026-12-08T08:00:02Z']));
+    writers.push(spawnWriter(['--service', 'all-runner', '--event', 'data-source', '--source', 'defillama', '--status', 'error', '--error', 'w3', '--ts', '2026-12-08T08:00:03Z']));
+    writers.push(spawnWriter(['--service', 'all-runner', '--event', 'work-cycle', '--status', 'ok', '--ts', '2026-12-08T08:00:04Z']));
+    // …and two CONCURRENT report runs racing the writers (each loads, ingests
+    // and saves with its own unique tmp file).
+    const reports: Array<Promise<number | null>> = [];
+    for (let i = 0; i < 2; i++) {
+      reports.push(new Promise<number | null>((res) => {
+        const p = spawn(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--events-dir', eventsDir, '--run-dir', join(dir, 'run'), '--json'], { stdio: 'ignore' });
+        p.on('exit', (c) => res(c));
+        p.on('error', () => res(null));
+      }));
+    }
+    const codes = await Promise.all([...writers, ...reports]);
+    // Writers must succeed; the racing reports may exit 0 or 1 (their
+    // findings-driven exit code), but never crash.
+    expect(codes.slice(0, 4).every((c) => c === 0)).toBe(true);
+    expect(codes.slice(4).every((c) => c === 0 || c === 1)).toBe(true);
+    // The event file has exactly the four appended events, every line valid
+    // (no interleaving corruption from concurrent appends).
+    const lines = readFileSync(join(eventsDir, 'all-runner.jsonl'), 'utf8').trim().split('\n');
+    expect(lines).toHaveLength(4);
+    for (const l of lines) expect(() => JSON.parse(l)).not.toThrow();
+    // A final report folds everything in exactly once.
+    const fin = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--events-dir', eventsDir, '--run-dir', join(dir, 'run'), '--json'], { encoding: 'utf8', timeout: 30000 });
+    expect(fin.status).toBe(0);
+    const svc = JSON.parse(fin.stdout).snapshot.services['all-runner'];
+    expect(svc.workCycles.successCount).toBe(2);
+    expect(svc.workCycles.failureCount).toBe(1);
+    expect(svc.dataSources['defillama'].lastError).toBe('w3');
+    // And the idempotency guarantee holds after the concurrent storm.
+    const again = spawnSync(TSX, [OPS_HEALTH_REPORT, '--state', statePath, '--events-dir', eventsDir, '--run-dir', join(dir, 'run'), '--json'], { encoding: 'utf8', timeout: 30000 });
+    const svc2 = JSON.parse(again.stdout).snapshot.services['all-runner'];
+    expect(svc2.workCycles).toEqual(svc.workCycles);
+    expect(svc2.dataSources).toEqual(svc.dataSources);
     rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -6,44 +6,56 @@
  * sandboxed run/log directory and a stub daemon script. All state is
  * isolated via EDGE_RUN_DIR / EDGE_LOG_DIR / EDGE_DAEMON_LIST; no real
  * service is started, no external call is made.
+ *
+ * Manifest-gate isolation (EM-OPS-002-R3-R2 §2): the deployed gate has NO
+ * runtime override — its policy evaluator is fixed and no environment
+ * variable can replace or disable it. Tests that exercise LOCKING against
+ * stub services (t-conc, t-rep, ...) that are intentionally not in the safe
+ * manifest therefore run a sandbox COPY of scripts-explore whose evaluator
+ * assignment is substituted with a runtime-generated allow-all stub
+ * (mode 0755, created in the tmp dir — nothing allow-all is committed).
+ * The POLICY itself is tested against the deployed gate and the REAL
+ * evaluator in the B-series, which inject nothing.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeManifestSandbox, REPO_ROOT, type ManifestSandbox } from './helpers/manifest-sandbox.js';
 
 // Repo root derived from this file's location (<root>/packages/scanner/test/) —
 // never hardcoded, so the suite works locally and on CI checkout paths.
-const ROOT = resolve(fileURLToPath(import.meta.url), '../../../..');
-const LAUNCHER = join(ROOT, 'scripts-explore/launch-all-daemons.sh');
-const SUPERVISOR = join(ROOT, 'scripts-explore/daemon-supervisor.sh');
-const DAEMONCTL = join(ROOT, 'scripts-explore/daemonctl.sh');
+const ROOT = REPO_ROOT;
+const D_LAUNCHER = join(ROOT, 'scripts-explore/launch-all-daemons.sh'); // deployed scripts
+const D_SUPERVISOR = join(ROOT, 'scripts-explore/daemon-supervisor.sh');
+const D_DAEMONCTL = join(ROOT, 'scripts-explore/daemonctl.sh');
+const D_WORKER = join(ROOT, 'scripts-explore/daemon-worker.sh');
+const TSX = join(ROOT, 'node_modules/.bin/tsx');
+const CHECKER_RUNNER = join(ROOT, 'packages/scanner/src/runners/service-manifest-check.ts');
 
 let tmp: string;
+let sb: ManifestSandbox;
+let roots: string[] = [];
 let supervisors: ChildProcess[] = [];
 
-function env(): NodeJS.ProcessEnv {
-  // R3 §1: the production EDGE_MANIFEST_ENFORCE bypass is gone. These
-  // process-integrity tests exercise LOCKING against stub services (t-conc,
-  // t-rep, ...) that are intentionally NOT in the safe manifest, so they
-  // INJECT a test checker via EDGE_MANIFEST_CHECK_BIN (replaces the checker
-  // binary — it cannot turn the gate off, which still fails closed). The
-  // manifest policy itself is tested against the REAL checker in the
-  // B-series below, which injects nothing.
-  return { ...process.env, EDGE_RUN_DIR: join(tmp, 'run'), EDGE_LOG_DIR: join(tmp, 'logs'), EDGE_MANIFEST_CHECK_BIN: STUB_CHECKER };
-}
-
 function setupTmp(fleetEntries: string[]) {
-  tmp = mkdtempSync(join(tmpdir(), 'emops002-lock-'));
+  sb = makeManifestSandbox('emops002-lock');
+  tmp = sb.root;
+  roots.push(tmp);
   const fleet = join(tmp, 'daemons.list');
   writeFileSync(fleet, fleetEntries.join('\n') + '\n');
   return { fleet };
 }
 
+/** Sandbox env: run/log relocation only. The sandbox copy's gate runs the
+ *  generated stub evaluator; nothing environment-selectable is involved. */
+function env(): NodeJS.ProcessEnv {
+  return sb.env();
+}
+
 function ctl(args: string[], fleet: string, expectFail = false) {
-  const r = spawnSync('bash', [DAEMONCTL, ...args], {
+  const r = spawnSync('bash', [sb.ctl, ...args], {
     env: { ...env(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 15000,
   });
   if (!expectFail && r.status !== 0) throw new Error(`daemonctl ${args.join(' ')} failed: ${r.stderr}\n${r.stdout}`);
@@ -51,13 +63,13 @@ function ctl(args: string[], fleet: string, expectFail = false) {
 }
 
 function launcher(fleet: string) {
-  return spawnSync('bash', [LAUNCHER], {
+  return spawnSync('bash', [sb.launcher], {
     env: { ...env(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 20000,
   });
 }
 
 function supervisorOnce(fleet: string) {
-  return spawnSync('bash', [SUPERVISOR, '--once'], {
+  return spawnSync('bash', [sb.supervisor, '--once'], {
     env: { ...env(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 20000,
   });
 }
@@ -103,19 +115,25 @@ function stopEverything(fleet: string) {
 }
 
 afterEach(() => {
-  if (tmp) {
-    const fleet = join(tmp, 'daemons.list');
-    if (existsSync(fleet)) stopEverything(fleet);
-    rmSync(tmp, { recursive: true, force: true });
+  for (const root of roots) {
+    const fleet = join(root, 'daemons.list');
+    if (existsSync(fleet)) {
+      // stopEverything needs the sandbox of the CURRENT tmp — stop via the
+      // last sandbox only when it matches; otherwise best-effort kill by pid files.
+      if (root === tmp) stopEverything(fleet);
+      else {
+        try { spawnSync('bash', [sb.ctl, 'stop-all'], { env: { ...process.env, EDGE_RUN_DIR: join(root, 'run'), EDGE_LOG_DIR: join(root, 'logs'), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 15000 }); } catch { /* */ }
+      }
+    }
+    rmSync(root, { recursive: true, force: true });
   }
+  roots = [];
 });
 
 const STUB_ALIVE = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-alive.sh');
 const STUB_QUIT = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-quit.sh');
 const STUB_RECORD = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-alive-record.sh');
 const STUB_EXIT0 = join(ROOT, 'packages/scanner/test/fixtures/stub-daemon-exit0.sh');
-const STUB_CHECKER = join(ROOT, 'packages/scanner/test/fixtures/stub-manifest-check-allow-all.sh');
-const WORKER = join(ROOT, 'scripts-explore/daemon-worker.sh');
 
 // Services refused by CLASS through the real manifest policy (no env or scope
 // is needed to reach the refusal, so the matrix is deterministic). One class
@@ -126,14 +144,23 @@ const REFUSED_MATRIX: Array<[string, string]> = [
   ['khype-carry-executor', 'disabled-suppressed'],
   ['totally-unknown-service', 'unclassified'],
 ];
-// A manifest-known service with no env/scope requirements — the positive
-// control proving the gate enforces policy, not everything.
-const ALLOWED_CONTROL = 'evidence-export';
 
-/** Real-checker env: no EDGE_MANIFEST_CHECK_BIN injection — the deployed
- *  gate runs the actual tsx policy runner. */
+// Positive control through the REAL gate: a manifest-authorized ID paired
+// with ITS CANONICAL script (R3-R2 §3). service-manifest-check is a pure
+// offline policy CLI; with the `all-runner` argument it prints ALLOWED and
+// exits 0 — the worker records one clean cycle and stops. No side effects.
+const ALLOWED_CONTROL = 'service-manifest-check';
+const CANONICAL_CHECKER = join(ROOT, 'packages/scanner/src/runners/service-manifest-check.ts');
+const CONTROL_FLEET_ENTRY = `${ALLOWED_CONTROL}:${CANONICAL_CHECKER}:all-runner`;
+
+/** Deployed-gate env: the real evaluator runs (no injection exists). */
 function realGateEnv(): NodeJS.ProcessEnv {
   return { ...process.env, EDGE_RUN_DIR: join(tmp, 'run'), EDGE_LOG_DIR: join(tmp, 'logs') };
+}
+
+/** Run the REAL policy CLI directly (id + optional script binding). */
+function checker(id: string, script?: string, extra: string[] = []) {
+  return spawnSync(TSX, [CHECKER_RUNNER, id, ...(script ? [script] : []), ...extra], { encoding: 'utf8', timeout: 20000 });
 }
 
 describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
@@ -141,7 +168,7 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
     const { fleet } = setupTmp(['t-conc:' + STUB_ALIVE + ':']);
     const runs = await Promise.all(Array.from({ length: 10 }, () =>
       new Promise<number | null>((resolve) => {
-        const p = spawn('bash', [LAUNCHER], { env: { ...env(), EDGE_DAEMON_LIST: fleet }, stdio: 'ignore' });
+        const p = spawn('bash', [sb.launcher], { env: { ...env(), EDGE_DAEMON_LIST: fleet }, stdio: 'ignore' });
         p.on('exit', (code) => resolve(code));
         p.on('error', () => resolve(null));
       })));
@@ -248,7 +275,7 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
 
   it('C8 supervisor single-instance guard: second supervisor refuses to run', () => {
     const { fleet } = setupTmp(['# empty fleet for guard test']);
-    const sup = spawn('bash', [SUPERVISOR], { env: { ...env(), EDGE_DAEMON_LIST: fleet }, stdio: 'ignore' });
+    const sup = spawn('bash', [sb.supervisor], { env: { ...env(), EDGE_DAEMON_LIST: fleet }, stdio: 'ignore' });
     supervisors.push(sup);
     // Give the first supervisor time to claim run/supervisor.lock.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
@@ -268,35 +295,34 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
     expect(countWorkers('t-ok')).toBe(1);
   });
 
-  // ── EM-OPS-002-R2 §1 / R3 §1 — manifest gate at every launch entry point ──
+  // ── EM-OPS-002-R2 §1 / R3-R2 §2/§3 — manifest gate at every launch entry point ──
+  // B-series spawn the DEPLOYED scripts: the fixed evaluator runs, nothing is
+  // injected (no such seam exists).
 
   it('B3 launch-all refuses a manifest-blocked service and starts an allowed one', () => {
-    // Fleet maps manifest-known ids to the stub script. The gate is always on
-    // (R3 removed the env bypass); no checker injection → the REAL policy runs.
     const { fleet } = setupTmp([
       'paper-trader:' + STUB_ALIVE + ':',
-      'evidence-export:' + STUB_ALIVE + ':',
+      CONTROL_FLEET_ENTRY,
     ]);
-    const r = spawnSync('bash', [LAUNCHER], {
+    const r = spawnSync('bash', [D_LAUNCHER], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
-      encoding: 'utf8', timeout: 20000,
+      encoding: 'utf8', timeout: 30000,
     });
     expect(r.status).toBe(0);
     expect(r.stdout).toContain('REFUSED: paper-trader');
-    expect(r.stdout).toContain('Started daemon: evidence-export');
-    // paper-trader was NOT started; evidence-export was.
+    expect(r.stdout).toContain(`Started daemon: ${ALLOWED_CONTROL}`);
     expect(countWorkers('paper-trader')).toBe(0);
-    expect(countWorkers('evidence-export')).toBe(1);
   });
 
   it('B4 daemonctl start refuses an explicit paper-trader start (exit 1)', () => {
     const { fleet } = setupTmp([]);
-    const r = spawnSync('bash', [DAEMONCTL, 'start', 'paper-trader', STUB_ALIVE], {
+    const r = spawnSync('bash', [D_DAEMONCTL, 'start', 'paper-trader', STUB_ALIVE], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
       encoding: 'utf8', timeout: 20000,
     });
     expect(r.status).toBe(1);
     expect(r.stdout).toContain('REFUSED');
+    expect(r.stdout).toContain('paper-only');
     expect(countWorkers('paper-trader')).toBe(0);
   });
 
@@ -305,11 +331,11 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
   it('B5 launch-all refuses paper-only/restricted/disabled/unclassified; starts the allowed control', () => {
     const { fleet } = setupTmp([
       ...REFUSED_MATRIX.map(([id]) => `${id}:${STUB_ALIVE}:`),
-      `${ALLOWED_CONTROL}:${STUB_ALIVE}:`,
+      CONTROL_FLEET_ENTRY,
     ]);
-    const r = spawnSync('bash', [LAUNCHER], {
+    const r = spawnSync('bash', [D_LAUNCHER], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
-      encoding: 'utf8', timeout: 30000,
+      encoding: 'utf8', timeout: 40000,
     });
     expect(r.status).toBe(0);
     for (const [id] of REFUSED_MATRIX) {
@@ -317,14 +343,13 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
       expect(countWorkers(id)).toBe(0);
     }
     expect(r.stdout).toContain(`Started daemon: ${ALLOWED_CONTROL}`);
-    expect(countWorkers(ALLOWED_CONTROL)).toBe(1);
     expect(r.stdout).toContain('refused=4');
   });
 
   it('B6 daemonctl start refuses every refused class (exit 1, nothing started)', () => {
     const { fleet } = setupTmp([]);
     for (const [id, cls] of REFUSED_MATRIX) {
-      const r = spawnSync('bash', [DAEMONCTL, 'start', id, STUB_ALIVE], {
+      const r = spawnSync('bash', [D_DAEMONCTL, 'start', id, STUB_ALIVE], {
         env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
         encoding: 'utf8', timeout: 20000,
       });
@@ -333,10 +358,11 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
       expect(r.stdout).toContain(cls === 'unclassified' ? 'unknown service' : cls);
       expect(countWorkers(id)).toBe(0);
     }
-    // Positive control: the same entry point starts an authorized service.
-    const ok = spawnSync('bash', [DAEMONCTL, 'start', ALLOWED_CONTROL, STUB_ALIVE], {
+    // Positive control: the same entry point starts an authorized ID with its
+    // canonical script (worker records one clean cycle and stops).
+    const ok = spawnSync('bash', [D_DAEMONCTL, 'start', ALLOWED_CONTROL, CANONICAL_CHECKER, 'all-runner'], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
-      encoding: 'utf8', timeout: 20000,
+      encoding: 'utf8', timeout: 30000,
     });
     expect(ok.status).toBe(0);
     expect(ok.stdout).toContain(`RUNNING: ${ALLOWED_CONTROL}`);
@@ -344,9 +370,9 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
 
   it('B7 supervisor recovery refuses every refused class and never restarts them', () => {
     const { fleet } = setupTmp(REFUSED_MATRIX.map(([id]) => `${id}:${STUB_ALIVE}:`));
-    const r = spawnSync('bash', [SUPERVISOR, '--once'], {
+    const r = spawnSync('bash', [D_SUPERVISOR, '--once'], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
-      encoding: 'utf8', timeout: 30000,
+      encoding: 'utf8', timeout: 40000,
     });
     expect(r.status).toBe(0);
     for (const [id] of REFUSED_MATRIX) {
@@ -354,20 +380,19 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
       expect(r.stdout).not.toContain(`STARTED: ${id}`);
       expect(countWorkers(id)).toBe(0);
     }
-    // Positive control: recovery starts an authorized service.
-    const { fleet: okFleet } = setupTmp([`${ALLOWED_CONTROL}:${STUB_ALIVE}:`]);
-    const ok = spawnSync('bash', [SUPERVISOR, '--once'], {
+    // Positive control: recovery starts an authorized ID + canonical script.
+    const { fleet: okFleet } = setupTmp([CONTROL_FLEET_ENTRY]);
+    const ok = spawnSync('bash', [D_SUPERVISOR, '--once'], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: okFleet },
       encoding: 'utf8', timeout: 30000,
     });
     expect(ok.stdout).toContain(`STARTED: ${ALLOWED_CONTROL}`);
-    expect(countWorkers(ALLOWED_CONTROL)).toBe(1);
   });
 
   it('B8 direct daemon-worker.sh invocation refuses every refused class (no state, no process)', () => {
     const { fleet } = setupTmp([]);
     for (const [id] of REFUSED_MATRIX) {
-      const r = spawnSync('bash', [WORKER, id, STUB_ALIVE], {
+      const r = spawnSync('bash', [D_WORKER, id, STUB_ALIVE], {
         env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
         encoding: 'utf8', timeout: 20000,
       });
@@ -378,15 +403,85 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
       expect(existsSync(join(tmp, 'run', `${id}.cycles`))).toBe(false);
       expect(countWorkers(id)).toBe(0);
     }
-    // Positive control: direct invocation of an authorized service works and
+    // Positive control: direct invocation with the CANONICAL script works and
     // records its (process) cycle like any worker-managed run.
-    const ok = spawnSync('bash', [WORKER, ALLOWED_CONTROL, STUB_EXIT0], {
+    const ok = spawnSync('bash', [D_WORKER, ALLOWED_CONTROL, CANONICAL_CHECKER, 'all-runner'], {
       env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
-      encoding: 'utf8', timeout: 20000,
+      encoding: 'utf8', timeout: 30000,
     });
     expect(ok.status).toBe(0);
     expect(existsSync(join(tmp, 'run', `${ALLOWED_CONTROL}.cycles`))).toBe(true);
     expect(existsSync(join(tmp, 'run', `${ALLOWED_CONTROL}.pid`))).toBe(false); // cleanup ran
+  });
+
+  // ── EM-OPS-002-R3-R2 §3 — script binding (ID ↔ canonical script) ──────
+
+  it('B9 the policy CLI binds the script: canonical pairing allowed, any other script refused', () => {
+    // ID-only queries (no script) are unchanged.
+    expect(checker('evidence-export').status).toBe(0);
+    // Canonical pairing is allowed.
+    expect(checker('evidence-export', join(ROOT, 'packages/scanner/src/runners/evidence-export.ts')).status).toBe(0);
+    expect(checker(ALLOWED_CONTROL, CANONICAL_CHECKER).status).toBe(0);
+    // Allowed ID + arbitrary script → script binding mismatch.
+    const mismatch = checker('evidence-export', STUB_ALIVE);
+    expect(mismatch.status).toBe(1);
+    expect(mismatch.stdout).toContain('script binding mismatch');
+    // Allowed ID + a script whose OWN identity is paper-only → refused, and
+    // the verdict names the owning service and class.
+    const smuggled = checker('evidence-export', join(ROOT, 'scripts-explore/paper-trader.mts'));
+    expect(smuggled.status).toBe(1);
+    expect(smuggled.stdout).toContain('script binding mismatch');
+    expect(smuggled.stdout).toContain('paper-trader');
+    expect(smuggled.stdout).toContain('paper-only');
+    // Blocked ID + its OWN canonical script → still refused on class.
+    const blockedWithOwn = checker('paper-trader', join(ROOT, 'scripts-explore/paper-trader.mts'));
+    expect(blockedWithOwn.status).toBe(1);
+    expect(blockedWithOwn.stdout).toContain('paper-only');
+    // pnpm-indirect entries with an explicit binding bind their fleet script.
+    const listener = checker('telegram-listener', join(ROOT, 'packages/alerts/src/listener.ts'),
+      ['--has-env', 'TELEGRAM_BOT_TOKEN', '--has-env', 'TELEGRAM_CHAT_ID']);
+    expect(listener.status).toBe(0);
+    // Entries without a bound script are not worker-launchable.
+    const nobind = checker('all-runner', STUB_ALIVE);
+    expect(nobind.status).toBe(1);
+    expect(nobind.stdout).toContain('binds no canonical script');
+  });
+
+  it('B10 an allowed ID paired with a non-canonical script is refused at every entry point', () => {
+    // launch-all
+    const { fleet } = setupTmp(['evidence-export:' + STUB_ALIVE + ':']);
+    const la = spawnSync('bash', [D_LAUNCHER], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
+      encoding: 'utf8', timeout: 30000,
+    });
+    expect(la.status).toBe(0);
+    expect(la.stdout).toContain('REFUSED: evidence-export');
+    expect(la.stdout).toContain('script binding mismatch');
+    expect(la.stdout).not.toContain('Started daemon: evidence-export');
+    expect(countWorkers('evidence-export')).toBe(0);
+    // daemonctl start
+    const dc = spawnSync('bash', [D_DAEMONCTL, 'start', 'evidence-export', STUB_ALIVE], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
+      encoding: 'utf8', timeout: 20000,
+    });
+    expect(dc.status).toBe(1);
+    expect(dc.stdout).toContain('script binding mismatch');
+    // supervisor recovery
+    const sup = spawnSync('bash', [D_SUPERVISOR, '--once'], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
+      encoding: 'utf8', timeout: 30000,
+    });
+    expect(sup.stdout).toContain('REFUSED: evidence-export');
+    expect(sup.stdout).not.toContain('STARTED: evidence-export');
+    // direct worker
+    const w = spawnSync('bash', [D_WORKER, 'evidence-export', STUB_ALIVE], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet },
+      encoding: 'utf8', timeout: 20000,
+    });
+    expect(w.status).toBe(1);
+    expect(w.stderr).toContain('launch not authorized by the service manifest');
+    expect(existsSync(join(tmp, 'run', 'evidence-export.pid'))).toBe(false);
+    expect(countWorkers('evidence-export')).toBe(0);
   });
 
   // ── EM-OPS-002-R2 §2 — file-descriptor inheritance regressions ────────

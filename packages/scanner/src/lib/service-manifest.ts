@@ -13,6 +13,39 @@
  * class-5 services require their per-service authorization scopes
  * regardless of environment, and class-6 services are refused outright.
  */
+import { existsSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** Repo root, derived from THIS file's location (never from cwd or env):
+ *  <root>/packages/scanner/src/lib/service-manifest.ts → five ups to root. */
+function repoRoot(): string {
+  return resolve(fileURLToPath(import.meta.url), '../../../../..');
+}
+
+/** Resolve a caller-supplied script argument to an absolute path. The fleet
+ *  format is repo-root-relative; absolute paths pass through, and an
+ *  existing cwd-relative path is honored as a convenience. */
+function resolveScriptArg(p: string): string {
+  if (isAbsolute(p)) return p;
+  if (existsSync(resolve(p))) return resolve(p);
+  return resolve(repoRoot(), p);
+}
+
+/** Canonical launched-script path for a manifest entry, if one is bound:
+ *  the explicit `script` field, else the tsx target when startCommand names
+ *  a script directly. pnpm-indirect commands without an explicit field bind
+ *  nothing (such services are not worker-launchable — fail-closed). */
+export function canonicalScriptFor(entry: ServiceEntry): string | undefined {
+  if (entry.script) return entry.script;
+  const sc = entry.startCommand;
+  if (!sc) return undefined;
+  if (sc.startsWith('tsx ')) {
+    const token = sc.split(/\s+/)[1];
+    return token ?? undefined;
+  }
+  return undefined;
+}
 
 export type ServiceClass =
   | 'offline-only'
@@ -27,6 +60,15 @@ export interface ServiceEntry {
   serviceClass: ServiceClass;
   /** Human-facing startup path (pnpm filter script or tsx target). */
   startCommand?: string;
+  /** Canonical launched-script path (repo-relative), when a concrete script
+   *  is derivable. EM-OPS-002-R3-R2 §3: the launch gate binds the SCRIPT the
+   *  caller supplies to this canonical path — an allowed service ID paired
+   *  with any other script is refused, so a blocked identity cannot be
+   *  smuggled in under an allowed one. Derived from startCommand when it
+   *  names a script directly (tsx target, or a pnpm filter script that is
+   *  itself a tsx target); entries with no derivable script are not
+   *  worker-launchable. */
+  script?: string;
   /** Environment variables the service needs to do its (allowed) work. */
   requiredEnv: string[];
   /** Per-service authorization scopes required for restricted-execution. */
@@ -51,7 +93,7 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   S({ id: 'evidence-export', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/evidence-export.ts --source id=path', notes: 'EM-OPS-002-R1 §4: reads local evidence files, writes verified export. No network.' }),
   S({ id: 'ops-health-report', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-report.ts', notes: 'EM-OPS-002-R1 §5: one-shot operational health digest; reads data/ops-health.json + run/*.restarts. --notify sends warning/critical via TelegramAlerter (operator-invoked; never opportunity-severity).' }),
   S({ id: 'service-manifest-check', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/service-manifest-check.ts <id>', notes: 'EM-OPS-002-R2 §1: launch-boundary policy CLI. Pure offline check (no network, no daemon start); invoked by manifest-gate.sh from daemonctl/launch-all/daemon-supervisor.' }),
-  S({ id: 'ops-health-record', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-record.ts --service ID --event ...', notes: 'EM-OPS-002-R2 §3 + R3 §3: operator CLI sharing ONE implementation (lib/ops-health-cycle.ts) with the wired runner call sites: khype-timeseries collectOnce, limusd-monitor collectOnce, all-runner tick, command-handler poll pass record work cycles; khype-timeseries/limusd-monitor also record direct data-source results. Offline; atomic write. Process-lifecycle cycles come from run/<name>.cycles (daemon-worker.sh).' }),
+  S({ id: 'ops-health-record', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-record.ts --service ID --event ...', notes: 'EM-OPS-002-R2 §3 + R3 §3 + R3-R2 §4: operator CLI sharing ONE implementation (lib/ops-health-cycle.ts) with the wired runner call sites: khype-timeseries collectOnce, limusd-monitor collectOnce, all-runner tick, command-handler poll pass record work cycles; khype-timeseries/limusd-monitor also record direct data-source results. Writers are APPEND-ONLY (data/ops-health-events/<id>.jsonl) — ops-health-report is the single state writer. Offline. Process-lifecycle cycles come from run/<name>.cycles (daemon-worker.sh).' }),
   S({ id: 'strategy-configs', serviceClass: 'offline-only', kind: 'library', requiredEnv: [], notes: 'Library (strategy config loader), not launchable.' }),
   S({ id: 'execution-simulator', serviceClass: 'offline-only', kind: 'library', requiredEnv: [], notes: 'Library (offline simulator), not launchable.' }),
 
@@ -74,8 +116,8 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   S({ id: 'precompile-arb-poc', serviceClass: 'external-read-only', kind: 'cli', requiredEnv: [], dataSources: ['hyperevm-rpc'], startCommand: 'tsx packages/scanner/src/runners/precompile-arb-poc.ts', notes: 'Research POC; one-shot, read-only RPC.' }),
 
   // ── 3. messaging-command ──────────────────────────────────────────
-  S({ id: 'telegram-listener', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], dataSources: ['telegram'], startCommand: 'pnpm --filter @edge/alerts listen' }),
-  S({ id: 'command-handler', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: [], dataSources: ['telegram', 'hyperliquid-info', 'hyperevm-rpc', 'vooi'], startCommand: 'pnpm --filter @edge/scanner start:commands -- --loop', notes: 'Consumes /tmp/telegram-inbox.jsonl written by telegram-listener; start listener first.' }),
+  S({ id: 'telegram-listener', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], dataSources: ['telegram'], startCommand: 'pnpm --filter @edge/alerts listen', script: 'packages/alerts/src/listener.ts' }),
+  S({ id: 'command-handler', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: [], dataSources: ['telegram', 'hyperliquid-info', 'hyperevm-rpc', 'vooi'], startCommand: 'pnpm --filter @edge/scanner start:commands -- --loop', script: 'packages/scanner/src/runners/command-handler.ts', notes: 'Consumes /tmp/telegram-inbox.jsonl written by telegram-listener; start listener first.' }),
   S({ id: 'alerts-test', serviceClass: 'messaging-command', kind: 'cli', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], requiredAuthScopes: ['messaging:test-send'], excludedFromFreshStart: true, exclusionReason: 'Sends an outbound Telegram message; presence of Telegram credentials alone does NOT authorize an outbound send (EM-OPS-002-R2 §1). Requires explicit messaging:test-send scope; not in the fresh-start autorun profile.', startCommand: 'pnpm --filter @edge/alerts test', notes: 'Sends one test message; use with care outside test mocks. External messaging/write capability is separated from read-only operation: this service is never auto-started and is refused by the launch gate unless the messaging:test-send scope is explicitly granted.' }),
 
   // ── 4. paper-only ─────────────────────────────────────────────────
@@ -83,7 +125,7 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   // paper-trader.mts blob is research scratch; it is classified explicitly
   // (not left "unknown") so the launch gate refuses it for a concrete
   // reason, and it is excluded from the general fleet (EM-OPS-002-R2 §1).
-  S({ id: 'paper-trader', serviceClass: 'paper-only', kind: 'daemon', requiredEnv: [], excludedFromFreshStart: true, exclusionReason: 'paper-only research scratch (scripts-explore/paper-trader.mts); accounting not independently supportable (EM-OPS-002-R1 §7). Removed from the general fleet (EM-OPS-002-R2 §1); not wired to operational health surfaces.' }),
+  S({ id: 'paper-trader', serviceClass: 'paper-only', kind: 'daemon', requiredEnv: [], excludedFromFreshStart: true, exclusionReason: 'paper-only research scratch (scripts-explore/paper-trader.mts); accounting not independently supportable (EM-OPS-002-R1 §7). Removed from the general fleet (EM-OPS-002-R2 §1); not wired to operational health surfaces.', script: 'scripts-explore/paper-trader.mts' }),
 
   // ── 5. restricted-execution ───────────────────────────────────────
   S({ id: 'euler-lending-executor', serviceClass: 'restricted-execution', kind: 'daemon', requiredEnv: ['AGENT_HYPE_PRIVKEY'], requiredAuthScopes: ['entrypoint:execute'], startCommand: 'tsx packages/scanner/src/runners/euler-lending-executor.ts', notes: 'Submits Euler transactions. Requires explicit authorization scope; default dryRun.' }),
@@ -162,7 +204,7 @@ export interface LaunchVerdict {
   reasons: string[];
 }
 
-export function evaluateLaunch(id: string, auth: LaunchAuthorization): LaunchVerdict {
+export function evaluateLaunch(id: string, auth: LaunchAuthorization, script?: string): LaunchVerdict {
   const entry = getManifestEntry(id);
   if (!entry) return { allowed: false, serviceId: id, serviceClass: 'unclassified', reasons: ['unknown service — not present in the safe service manifest'] };
   const reasons: string[] = [];
@@ -192,5 +234,32 @@ export function evaluateLaunch(id: string, auth: LaunchAuthorization): LaunchVer
   if (missingEnv.length > 0) {
     reasons.push(`missing required env: ${missingEnv.join(', ')}`);
   }
+
+  // Script binding (EM-OPS-002-R3-R2 §3): when the caller supplies the script
+  // it intends to launch (every launch entry point does), it must match the
+  // entry's canonical script. An allowed service ID paired with any other
+  // script is refused, so a paper-only/restricted/suppressed identity cannot
+  // be smuggled in under an allowed one. This is evaluated IN ADDITION to the
+  // class checks above — a class refusal stands even when the script matches.
+  if (script !== undefined) {
+    const canonical = canonicalScriptFor(entry);
+    if (!canonical) {
+      reasons.push('entry binds no canonical script — not worker-launchable; run it via its documented startCommand instead');
+    } else {
+      const requested = resolveScriptArg(script);
+      const canonicalAbs = resolve(repoRoot(), canonical);
+      if (requested !== canonicalAbs) {
+        let detail = `script binding mismatch: launch of ${id} is authorized only for its canonical script (${canonical}); provided ${script}`;
+        const owner = SERVICE_MANIFEST.find((e) => {
+          if (e === entry) return false;
+          const own = canonicalScriptFor(e);
+          return own !== undefined && resolve(repoRoot(), own) === requested;
+        });
+        if (owner) detail += ` — provided script belongs to ${owner.id} (${owner.serviceClass})`;
+        reasons.push(detail);
+      }
+    }
+  }
+
   return { allowed: reasons.length === 0, serviceId: id, serviceClass: entry.serviceClass, reasons };
 }

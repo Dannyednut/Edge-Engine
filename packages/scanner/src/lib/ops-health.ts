@@ -14,7 +14,9 @@
 
 export const OPS_HEALTH_SCHEMA_VERSION = 'edge.ops-health.v1';
 
-import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 export interface DataSourceHealth {
   lastOkTs: string | null;
@@ -74,6 +76,11 @@ export interface OpsHealthState {
   updatedAt: string;
   services: Record<string, ServiceHealth>;
   ingestion: Record<string, IngestionCursor>;
+  /** Line cursors for the append-only runner event log
+   *  (data/ops-health-events/<id>.jsonl), folded in by the report
+   *  (EM-OPS-002-R3-R2 §4). Kept separate from `ingestion` so the
+   *  worker-file cursor shape stays stable. */
+  eventCursors: Record<string, number>;
 }
 
 const MAX_RESTARTS_kept = 50;
@@ -106,7 +113,7 @@ function normalizeService(raw: ServiceHealth): ServiceHealth {
 export class OpsHealthStore {
   private state: OpsHealthState;
   constructor(private readonly path: string) {
-    this.state = { schemaVersion: OPS_HEALTH_SCHEMA_VERSION, updatedAt: new Date().toISOString(), services: {}, ingestion: {} };
+    this.state = { schemaVersion: OPS_HEALTH_SCHEMA_VERSION, updatedAt: new Date().toISOString(), services: {}, ingestion: {}, eventCursors: {} };
   }
 
   static load(path: string): OpsHealthStore {
@@ -125,6 +132,7 @@ export class OpsHealthStore {
         store.state = {
           ...parsed,
           ingestion: parsed.ingestion ?? {},
+          eventCursors: parsed.eventCursors ?? {},
           services: Object.fromEntries(
             Object.entries(parsed.services ?? {}).map(([id, s]) => [id, normalizeService(s)]),
           ),
@@ -146,6 +154,16 @@ export class OpsHealthStore {
   private cursor(serviceId: string): IngestionCursor {
     if (!this.state.ingestion[serviceId]) this.state.ingestion[serviceId] = emptyCursor();
     return this.state.ingestion[serviceId];
+  }
+
+  /** Line cursor of the append-only runner event log for a service. */
+  eventCursor(serviceId: string): number {
+    return this.state.eventCursors[serviceId] ?? 0;
+  }
+
+  setEventCursor(serviceId: string, lines: number): void {
+    this.state.eventCursors[serviceId] = lines;
+    this.touch();
   }
 
   recordCycle(serviceId: string, result: { ok: boolean; error?: string; ts?: string }): void {
@@ -267,8 +285,15 @@ export class OpsHealthStore {
   }
 
   save(): void {
-    const tmp = `${this.path}.tmp`;
     this.touch();
+    // Unique tmp name (R3-R2 §4): two concurrent writer processes must never
+    // collide on the same temporary file; each writes its own tmp and the
+    // final rename is atomic. The report is the only process that folds
+    // events into this file, so a lost update between two concurrent REPORT
+    // runs is re-derived from the append-only event log on the next run —
+    // never lost permanently.
+    mkdirSync(dirname(this.path), { recursive: true });
+    const tmp = `${this.path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state, null, 2) + '\n');
     renameSync(tmp, this.path);
   }
