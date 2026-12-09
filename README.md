@@ -5,7 +5,7 @@
 [![Status](https://img.shields.io/badge/status-RESEARCH%2FPAPER-yellow)]()
 [![Track Record](https://img.shields.io/badge/paper%20P%26L-not%20audited-lightgrey)]()
 [![Win Rate](https://img.shields.io/badge/paper%20win%20rate-not%20audited-lightgrey)]()
-[![Strategies](https://img.shields.io/badge/strategies-29-orange)]()
+[![Strategies](https://img.shields.io/badge/strategies-30%20wired-orange)]()
 [![Tests](https://img.shields.io/badge/tests-124-brightgreen)]()
 
 > **Disclaimer:** The paper-trader performance figures referenced in this
@@ -31,7 +31,7 @@ edge-engine/
 │   ├── pumpapi-client/          # Pump.fun API client
 │   ├── backpack-client/         # Backpack exchange client
 │   ├── executor/                # Atomic execution (7 clients)
-│   ├── scanner/                 # 33 strategies + 27 runners
+│   ├── scanner/                 # 32 strategy classes (30 wired) + 33 runners
 │   ├── orchestrator/            # 6 subagent coordination
 │   ├── enterprise/              # Operations, risk, client, reporting
 │   └── (simulator removed)      # Placeholder removed
@@ -61,7 +61,7 @@ pnpm build
 # 4. Start all daemons
 bash scripts-explore/launch-all-daemons.sh
 
-# 5. Run all 29 strategies in parallel
+# 5. Run all 30 wired strategies in parallel (hl_lst_arb suppressed)
 pnpm --filter @edge/scanner start:all
 
 # 6. View enterprise dashboard
@@ -71,7 +71,7 @@ pnpm --filter @edge/scanner start:enterprise-dashboard
 bash scripts-explore/system-health-check.sh
 ```
 
-## Strategy Portfolio (33 strategies)
+## Strategy Portfolio (32 strategy classes, 30 wired in all-runner; hl_lst_arb SUPPRESSED — EM-STRAT-016-WO-01)
 
 ### Original 22 (Briefs 01-03)
 PerpFunding, CexHlFundingArb, DexCexFlashloan, SolanaMultiAmmArb, PredictionArb, SportsArb, PendleBoros, TokenizedEquity, CexLikeDexPriceArb, HlAmmArb, HlLstArb, GoldArb, EquityPerpCrossVenue, LstYieldComparison, PtKhypeYieldArb, PtYieldArb, EulerLendingArb, HlSpotBasis, HlpYield, CrossDexArb, PrecompileFlashloanArb, VooiExecutor
@@ -79,7 +79,7 @@ PerpFunding, CexHlFundingArb, DexCexFlashloan, SolanaMultiAmmArb, PredictionArb,
 ### New 11 (migrated from research)
 DefiLlamaYield, RwaTreasury, StablecoinDepeg, LiquidationBackrun, OrderbookImbalance, FundingDivergence, AirdropFarming, LeverageLoop, WhaleSignal, CexDexBridge, SportsArbReal
 
-## Background Daemons (10 + 1 supervisor)
+## Background Daemons (11 + 1 supervisor)
 
 1. telegram-listener — receive principal commands
 2. command-handler — process inbox
@@ -91,11 +91,18 @@ DefiLlamaYield, RwaTreasury, StablecoinDepeg, LiquidationBackrun, OrderbookImbal
 8. wallet-funding-alert — USDC deposit detection (30s)
 9. realtime-spread-monitor — fast price spread alerts (5s)
 10. khype-timeseries — kHYPE yield time-series collector (30min, zero-capital research)
-11. daemon-supervisor — auto-restarts dead daemons (60s, started separately)
+11. limusd-monitor — limUSD PT/SY/NAV monitor (10min, zero-capital research)
+12. daemon-supervisor — auto-restarts dead daemons (60s, started separately)
 
-> **Inventory note:** `launch-all-daemons.sh` starts daemons 1–10.
-> `daemon-supervisor.sh` is started separately and monitors all 10 daemons
-> plus itself. Both scripts must be run for a full startup.
+> **Inventory note (reconciled by EM-OPS-002-R1 §8):**
+> `launch-all-daemons.sh` starts daemons 1–11 from the single fleet list
+> `scripts-explore/daemons.list`. `daemon-supervisor.sh` is started
+> separately (single-instance via flock) and monitors the same list.
+> EI-S008 (`khype-cadence-sampler`) is excluded from the fleet by the
+> Principal instruction: do not restart or modify. Duplicate instances
+> are prevented by identity-verified flock ownership
+> (`scripts-explore/lib/daemon-lock.sh`); stop services with
+> `scripts-explore/daemonctl.sh stop <name>` — never pkill patterns.
 
 ## Track Record (PAPER TRADING — NOT LIVE, NOT AUDITED)
 

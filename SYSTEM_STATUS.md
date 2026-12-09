@@ -1,9 +1,19 @@
 # Edge-Engine System Status — Oct 7 2026 (Updated 16:35 UTC)
 
+> **EM-OPS-002-R1 §8 reconciliation note (2026-12-07, audited at main `d5e24b1`):**
+> counts below are corrected to the implemented state — 30 strategies are
+> wired in all-runner (32 classes); 11 daemons are managed via
+> `scripts-explore/daemons.list` + supervisor; 20 `start:*` CLI scripts
+> exist; command-handler implements 10 Telegram commands. `hl_lst_arb`
+> (kHYPE carry) is SUPPRESSED in committed source (PR #19, merged at
+> `d5e24b1`); `start:go-live` does not exist. All APR/$ figures in this
+> file are unreconciled paper-era projections (see
+> `docs/pnl-db-semantics-audit.md`) — treat as historical, not operational.
+
 ## Live Status
-- **Strategies**: 19 running in parallel
-- **Background processes**: 4 (scanner, listener, command handler, opp monitor)
-- **Total commits**: 109
+- **Strategies**: 30 wired in all-runner (32 classes; hl_lst_arb SUPPRESSED, EM-STRAT-016-WO-01)
+- **Background processes**: 11 managed daemons + 1 supervisor (see scripts-explore/daemons.list)
+- **Total commits**: 109 (as of this file's last update; see git log for current)
 - **Alias assets decoded**: 192/298 (64%)
 
 ## Top Opportunities (live, verified with priceSpreadAtSize)

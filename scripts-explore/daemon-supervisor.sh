@@ -1,108 +1,92 @@
-#!/bin/bash
-# Daemon Supervisor — ensures all daemons stay alive
-# Checks every 60s, restarts dead daemons
+#!/usr/bin/env bash
+# Daemon Supervisor — keeps the managed fleet alive, duplicate-safe.
+# (EM-OPS-002-R1 §3, EI-013. Rewritten on lib/daemon-lock.sh.)
 #
-# Duplicate prevention:
-#   The supervisor checks both the PID file AND the process table before
-#   starting a new wrapper. If a wrapper is in its 5-second restart sleep,
-#   the wrapper process (bash -c) is still alive and will be detected by
-#   the PID file check, preventing a duplicate wrapper.
+# Usage: bash scripts-explore/daemon-supervisor.sh [--once]
+#   --once : run a single recovery pass and exit (deterministic tests).
 #
-#   The supervisor also tracks wrapper PIDs (the setsid bash -c process)
-#   separately from child PIDs (the tsx process). A wrapper being alive
-#   means the daemon is managed, even if the child tsx is temporarily
-#   crashed and sleeping in the restart loop.
+# Guarantees:
+#   - Single supervisor: a second invocation fails flock on
+#     run/supervisor.lock and exits immediately instead of doubling the
+#     recovery machinery.
+#   - No duplicate worker during a temporary restart interval: the worker
+#     holds its per-service lock for its whole life (including the 5s
+#     restart sleep), and liveness is identity-verified, so a recovery
+#     pass cannot mistake a restarting worker for a dead one.
+#   - Recovery spawn is serialized per service by the same lock, so the
+#     supervisor and a concurrent launcher cannot double-spawn.
+#   - Fleet = scripts-explore/daemons.list (single source of truth).
 
-cd /home/z/my-project/edge-engine
+set -u
+_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
+# shellcheck source=lib/daemon-lock.sh
+source "$_LIB_DIR/daemon-lock.sh"
+# shellcheck source=lib/manifest-gate.sh
+source "$_LIB_DIR/manifest-gate.sh"
 
-mkdir -p logs run
+FLEET="${EDGE_DAEMON_LIST:-$EDGE_ENGINE_ROOT/scripts-explore/daemons.list}"
+ONCE=0
+[ "${1:-}" = "--once" ] && ONCE=1
 
-DAEMONS=(
-  "telegram-listener:packages/alerts/src/listener.ts:"
-  "command-handler:packages/scanner/src/runners/command-handler.ts:--loop"
-  "realtime-opp-alerts:scripts-explore/realtime-opp-alerts.mts:"
-  "opp-db:scripts-explore/opp-db.mts:--loop"
-  "hl-funding-alerts:scripts-explore/hl-funding-alerts.mts:"
-  "paper-trader:scripts-explore/paper-trader.mts:"
-  "risk-dashboard:scripts-explore/risk-dashboard-v2.mts:"
-  "wallet-funding-alert:scripts-explore/wallet-funding-alert.mts:"
-  "realtime-spread-monitor:scripts-explore/realtime-spread-monitor.mts:"
-  "khype-timeseries:packages/scanner/src/runners/khype-timeseries.ts:"
-  "khype-cadence-sampler:packages/scanner/src/runners/khype-cadence-sampler.ts:"
-  "limusd-monitor:packages/scanner/src/runners/limusd-monitor.ts:"
-)
+cd "$EDGE_ENGINE_ROOT"
+mkdir -p "$EDGE_RUN_DIR" logs
 
-# Check if a daemon wrapper is already managing this script.
-# Returns 0 (managed) or 1 (needs restart).
-is_managed() {
-  local NAME=$1
-  local SCRIPT=$2
-  local PID_FILE="run/${NAME}.pid"
+if ! supervisor_try_lock 8; then
+  echo "[$(date -Iseconds)] Supervisor already running — exiting (single-instance guard)"
+  exit 0
+fi
 
-  # Check 1: PID file exists and the process is alive
-  if [ -f "$PID_FILE" ]; then
-    local PID=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-      # The wrapper process is alive — daemon is managed
-      return 0
+echo "[$(date -Iseconds)] Daemon supervisor started (pid $$)"
+echo "[$(date -Iseconds)] Monitoring fleet from daemons.list with identity-verified locking"
+
+recovery_pass() {
+  local restarts=0
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    case "$entry" in ''|'#'*) continue ;; esac
+    name="${entry%%:*}"
+    rest="${entry#*:}"
+    script="${rest%%:*}"
+    arg="${rest#*:}"
+    [ "$arg" = "$rest" ] && arg=""
+
+    # Launch-boundary enforcement (EM-OPS-002-R2 §1): never restart a
+    # service the manifest refuses, even if it is listed in the fleet.
+    if ! manifest_check "$name" "$script" ${arg:+"$arg"} >/dev/null 2>&1; then
+      echo "[$(date -Iseconds)] REFUSED: $name — launch not authorized by the service manifest; not restarted"
+      continue
     fi
-    # PID file exists but process is dead — stale lock
-    rm -f "$PID_FILE"
-  fi
 
-  # Check 2: Look for any running wrapper that references this script
-  # This catches wrappers started by the launcher (which also writes PID files)
-  local wrapper_count=$(ps aux | grep "tsx.*${SCRIPT}" | grep -v grep | wc -l)
-  if [ "$wrapper_count" -gt 0 ]; then
-    # A tsx process for this script is running — daemon is managed
-    return 0
-  fi
+    if daemon_alive "$name"; then
+      continue
+    fi
 
-  # Also check for wrapper bash processes in their 5-second sleep
-  # The wrapper is a bash -c process that runs the while loop
-  local bash_wrapper=$(ps aux | grep "bash -c" | grep "${NAME}" | grep -v grep | wc -l)
-  if [ "$bash_wrapper" -gt 0 ]; then
-    return 0
-  fi
-
-  return 1  # not managed — needs restart
+    # Dead or stale: take the per-service lock briefly to clear the stale
+    # record atomically, release, then spawn (the worker claims ownership
+    # via its own lifetime flock).
+    if daemon_acquire_lock "$name"; then
+      daemon_clear_stale "$name"
+      daemon_release_lock
+      echo "[$(date -Iseconds)] RESTARTING: $name (script: $script ${arg:-})"
+      if daemon_ensure_running "$name" "$script" ${arg:+"$arg"}; then
+        echo "[$(date -Iseconds)] STARTED: $name (pid $(daemon_recorded_pid "$name" 2>/dev/null || echo '?'))"
+        restarts=$((restarts + 1))
+      else
+        echo "[$(date -Iseconds)] ERROR: $name worker did not claim ownership"
+      fi
+    else
+      # Lock held → the owning worker or a mid-claim spawner has it.
+      echo "[$(date -Iseconds)] SKIP: $name lock busy (start in progress)"
+    fi
+  done < "$FLEET"
+  return "$restarts"
 }
 
-check_and_restart() {
-  local name="$1"
-  local script="$2"
-  local arg="$3"
-
-  if is_managed "$name" "$script"; then
-    return 0  # already managed
-  fi
-
-  echo "[$(date -Iseconds)] RESTARTING: $name (script: $script)"
-
-  ( setsid bash -c "
-    cd /home/z/my-project/edge-engine
-    echo \$\$ > run/${name}.pid
-    exec >> logs/${name}.log 2>&1
-    echo \"[\$(date -Iseconds)] daemon ${name} restarting (via supervisor), pid=\$\$\"
-    while true; do
-      ./node_modules/.bin/tsx ${script} ${arg}
-      EXIT=\$?
-      echo \"[\$(date -Iseconds)] ${name} exited with \$EXIT — restarting in 5s\"
-      sleep 5
-    done
-  " </dev/null >/dev/null 2>&1 & )
-
-  echo "[$(date -Iseconds)] STARTED: $name"
-}
-
-echo "[$(date -Iseconds)] Daemon supervisor started"
-echo "[$(date -Iseconds)] Monitoring ${#DAEMONS[@]} daemons with PID-file duplicate prevention"
+if [ "$ONCE" -eq 1 ]; then
+  recovery_pass
+  exit 0
+fi
 
 while true; do
-  for daemon in "${DAEMONS[@]}"; do
-    IFS=':' read -r name script arg <<< "$daemon"
-    check_and_restart "$name" "$script" "$arg"
-  done
-
+  recovery_pass
   sleep 60
 done

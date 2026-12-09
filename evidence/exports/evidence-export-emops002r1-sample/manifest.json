@@ -1,0 +1,89 @@
+{
+  "schemaVersion": "edge.evidence.v1",
+  "exportId": "evidence-20261208T065611Z-5bd0e4e2",
+  "createdAt": "2026-12-08T06:56:11.366Z",
+  "tool": "packages/scanner/src/runners/evidence-export.ts",
+  "sources": [
+    {
+      "id": "khope-defi",
+      "path": "data/khope-study/observations.jsonl",
+      "sha256": "5dfbc7a41f592bb3612aed0a80dba5c6b7f8b022ae5005b9affd9e80fee5e4bc",
+      "bytes": 9325,
+      "recordsRead": 27,
+      "recordsExported": 27,
+      "duplicateRecords": 0,
+      "malformedLines": 0,
+      "gapRecords": 0,
+      "duplicateRecordIds": [],
+      "firstPayloadTs": "2026-10-13T12:27:57Z",
+      "lastPayloadTs": "2026-10-15T16:10:45Z"
+    },
+    {
+      "id": "khope-cadence",
+      "path": "data/khope-study/cadence-observations.jsonl",
+      "sha256": "724c8db7da007ac794692092bfe42086bbd9b34cf4bd7df1d993a2ec46bee31b",
+      "bytes": 10556,
+      "recordsRead": 18,
+      "recordsExported": 19,
+      "duplicateRecords": 0,
+      "malformedLines": 0,
+      "gapRecords": 1,
+      "duplicateRecordIds": [],
+      "firstPayloadTs": "2026-10-15T04:56:00Z",
+      "lastPayloadTs": "2026-10-15T16:10:44Z",
+      "cadenceMinutes": 30
+    },
+    {
+      "id": "limusd",
+      "path": "data/limusd-study/observations.jsonl",
+      "sha256": "d2eb5ccb50a1c4810f1727e600cacc2d6d8312f730290d5546f007f988d6c8f6",
+      "bytes": 51358,
+      "recordsRead": 69,
+      "recordsExported": 67,
+      "duplicateRecords": 5,
+      "malformedLines": 0,
+      "gapRecords": 3,
+      "duplicateRecordIds": [
+        "0eef21cd03d1090e",
+        "8a8b3dcddc12fae2",
+        "8a8b3dcddc12fae2",
+        "346f4adf8ae9434e",
+        "72642a3deb61e8d8"
+      ],
+      "firstPayloadTs": "2026-10-14T16:36:56Z",
+      "lastPayloadTs": "2026-10-20T17:41:17Z",
+      "cadenceMinutes": 10
+    }
+  ],
+  "files": [
+    {
+      "name": "records.jsonl",
+      "sha256": "cae1da6e19d789b9ca7597378054cc227975b966a54daadcf9bbb4b6ce985b84",
+      "bytes": 89825,
+      "records": 113
+    }
+  ],
+  "gapDetection": {
+    "sequenceHoleRule": "When a source declares a sequenceKey (integer counter), a hole between prevSeq+1 and cur emits one __gap record per missing integer; payloads are never fabricated to fill holes.",
+    "cadenceRule": "When a source declares cadenceMinutes, a timestamp delta exceeding cadenceMinutes*1.5 between consecutive records emits one __gap record spanning [fromTs,toTs]; the threshold multiplier is explicit so the classification is reproducible."
+  },
+  "totals": {
+    "recordsRead": 109,
+    "recordsExported": 113,
+    "gapRecords": 4,
+    "duplicateRecords": 5,
+    "malformedLines": 0,
+    "exportIntegrityVerified": true,
+    "sourceCoverage": {
+      "sourcesWithGaps": 2,
+      "sourcesWithDuplicates": 1,
+      "sourcesWithMalformed": 0,
+      "note": "Source coverage is independent of export integrity: gaps, duplicates and malformed lines describe the SOURCE, not the export artifact. exportIntegrityVerified=true means only that the export files were written and hash-verified."
+    }
+  },
+  "notes": [
+    "Payloads are verbatim source records; nothing is reconstructed or backfilled.",
+    "Gaps are explicit __gap records; duplicates are dropped and listed by recordId.",
+    "exportIntegrityVerified (artifact integrity) and sourceCoverage (source completeness) are reported separately (EM-OPS-002-R2 §4)."
+  ]
+}

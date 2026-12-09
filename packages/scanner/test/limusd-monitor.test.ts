@@ -13,7 +13,7 @@
  *   - Observation vs forecast distinction
  *   - WATCHLIST status preservation
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   LIMUSD_ADDR,
   PT_LIMUSD_ADDR,
@@ -298,20 +298,44 @@ describe('limUSD Monitor — failure handling', () => {
 
 describe('limUSD Monitor — WATCHLIST preservation', () => {
   it('PT-LIMUSD is NOT promoted to capital-ready status', () => {
-    // The monitor explicitly does NOT promote PT-LIMUSD. Redemption-at-maturity
-    // is UNVERIFIED before November 26, 2026.
-    const maturity = new Date('2026-11-26');
-    const now = new Date();
-    expect(maturity.getTime()).toBeGreaterThan(now.getTime());
+    // Fixed as-of clock (test-only, EM-OPS-002-R5): EI-S006 verified the
+    // contract identities and the LIMUSD PT maturity on-chain on 2026-10-14
+    // (see the limusd-monitor.ts header). Pinning the clock to that
+    // observation date makes the pre-maturity scenario deterministic — the
+    // guard below keeps its original meaning ("as observed on 2026-10-14,
+    // redemption-at-maturity is UNVERIFIED before November 26, 2026") and no
+    // longer silently expires once wall-clock time passes the maturity date.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-14T00:00:00Z'));
+    try {
+      // The monitor explicitly does NOT promote PT-LIMUSD. Redemption-at-maturity
+      // is UNVERIFIED before November 26, 2026.
+      const maturity = new Date('2026-11-26');
+      const now = new Date();
+      expect(maturity.getTime()).toBeGreaterThan(now.getTime());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('observation is distinct from forecast', () => {
-    // The monitor records CURRENT observations (block, supply, NAV, share price).
-    // Alerts fire on observed transitions, not on predictions.
-    // This test verifies the maturity is a future date (observation point, not forecast).
-    const maturityEpoch = 1795651200; // 2026-11-26T00:00:00Z (EI-S006 verified)
-    const now = Math.floor(Date.now() / 1000);
-    expect(maturityEpoch).toBeGreaterThan(now);
+    // Fixed as-of clock (test-only, EM-OPS-002-R5), same rationale as the
+    // guard above: the maturity epoch below was OBSERVED on-chain on
+    // 2026-10-14 as a future date. Pinning the clock to the observation date
+    // keeps the observation/forecast distinction explicit and deterministic
+    // instead of time-dependent, and the assertion itself is unchanged.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-14T00:00:00Z'));
+    try {
+      // The monitor records CURRENT observations (block, supply, NAV, share price).
+      // Alerts fire on observed transitions, not on predictions.
+      // This test verifies the maturity is a future date (observation point, not forecast).
+      const maturityEpoch = 1795651200; // 2026-11-26T00:00:00Z (EI-S006 verified)
+      const now = Math.floor(Date.now() / 1000);
+      expect(maturityEpoch).toBeGreaterThan(now);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

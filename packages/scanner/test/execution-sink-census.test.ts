@@ -562,22 +562,33 @@ describe('EM-STRAT-012 submission-sink census — Phase-0.5 + R2 perimeter', () 
   });
 
   it('the daemon supervisor launches no submission-capable script', () => {
-    // scripts-explore/daemon-supervisor.sh is the only shell launcher in the
-    // scanned perimeter. Its DAEMONS list must contain only read-only
-    // alert/monitor daemons — never a quarantined path or an executor.
-    const src = readFileSync(resolve(SCRIPTS_EXPLORE_DIR, 'daemon-supervisor.sh'), 'utf8');
+    // EM-OPS-002-R1: the fleet manifest moved to scripts-explore/daemons.list
+    // (single source of truth consumed by BOTH daemon-supervisor.sh and
+    // launch-all-daemons.sh). The census follows the manifest: ACTIVE
+    // (non-comment) entries must be read-only alert/monitor daemons only —
+    // never a quarantined path or an executor.
+    const src = readFileSync(resolve(SCRIPTS_EXPLORE_DIR, 'daemons.list'), 'utf8');
+    const active = src.split('\n')
+      .filter(l => { const t = l.trim(); return t && !t.startsWith('#'); })
+      .join('\n');
     const forbidden = [
       ...QUARANTINED_SCRIPTS.map(q => q.replace('.mts', '')),
       'executor', 'go-live', 'live-trading', 'hl-place-order', 'hl-order',
     ];
-    const daemonsSection = src.slice(src.indexOf('DAEMONS=('), src.indexOf(')', src.indexOf('DAEMONS=(')));
     for (const f of forbidden) {
-      expect(daemonsSection).not.toContain(f);
+      expect(active).not.toContain(f);
     }
-    // Every launched entry must be an alert/monitor script.
-    for (const known of ['telegram-listener', 'command-handler', 'realtime-opp-alerts', 'opp-db', 'hl-funding-alerts', 'paper-trader', 'risk-dashboard', 'wallet-funding-alert', 'realtime-spread-monitor', 'khype-timeseries', 'khype-cadence-sampler', 'limusd-monitor']) {
-      expect(daemonsSection).toContain(known);
+    // Every managed entry must be an alert/monitor script.
+    for (const known of ['telegram-listener', 'command-handler', 'realtime-opp-alerts', 'opp-db', 'hl-funding-alerts', 'risk-dashboard', 'wallet-funding-alert', 'realtime-spread-monitor', 'khype-timeseries', 'limusd-monitor']) {
+      expect(active).toContain(known);
     }
+    // EI-S008 (khype-cadence-sampler) exclusion stays visible, not silent.
+    expect(src).toMatch(/^\s*#\s*khype-cadence-sampler:/m);
+    expect(active).not.toContain('khype-cadence-sampler');
+    // EM-OPS-002-R2 §1: paper-trader is removed from the general fleet
+    // (paper-only research scratch); the exclusion must stay visible.
+    expect(src).toMatch(/^\s*#\s*paper-trader:/m);
+    expect(active).not.toContain('paper-trader');
   });
 
   // ── Per-file inventory: exact occurrence counts ─────────────────────────
