@@ -38,7 +38,7 @@ ARGS=("$@")
 # must not become an alternate launch route around the service policy. The
 # check runs before any lock is taken or pid/meta written; a refused worker
 # leaves no state behind.
-verdict="$(manifest_check "$NAME" "$SCRIPT")" || {
+verdict="$(manifest_check "$NAME" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"})" || {
   echo "REFUSED: $NAME — launch not authorized by the service manifest; worker exiting" >&2
   echo "$verdict" >&2
   exit 1

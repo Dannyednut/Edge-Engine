@@ -69,6 +69,17 @@ export interface ServiceEntry {
    *  itself a tsx target); entries with no derivable script are not
    *  worker-launchable. */
   script?: string;
+  /** Permitted argument vector for a worker/daemon launch of this entry
+   *  (EM-OPS-002-R4 §2). Defaults to [] (no extra arguments) when absent.
+   *  The launch gate binds the caller-supplied argument vector to this list
+   *  by EXACT equality — any additional, missing or reordered argument is
+   *  refused. This closes the execution-policy boundary: a capability that
+   *  requires separate authorization (e.g. ops-health-report --notify, which
+   *  enables outbound Telegram messaging on an offline-only service) cannot
+   *  become available merely by adding a command-line argument, because it
+   *  is not in any entry's allowedArgs and the general launch boundary
+   *  grants no scopes. */
+  allowedArgs?: string[];
   /** Environment variables the service needs to do its (allowed) work. */
   requiredEnv: string[];
   /** Per-service authorization scopes required for restricted-execution. */
@@ -91,8 +102,8 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   S({ id: 'performance-tracker', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/performance-tracker.ts', notes: 'Reads data/performance-log.jsonl.' }),
   S({ id: 'alerts-read-inbox', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'pnpm --filter @edge/alerts read-inbox', notes: 'Reads /tmp/telegram-inbox.jsonl; must not run concurrently with command-handler.' }),
   S({ id: 'evidence-export', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/evidence-export.ts --source id=path', notes: 'EM-OPS-002-R1 §4: reads local evidence files, writes verified export. No network.' }),
-  S({ id: 'ops-health-report', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-report.ts', notes: 'EM-OPS-002-R1 §5: one-shot operational health digest; reads data/ops-health.json + run/*.restarts. --notify sends warning/critical via TelegramAlerter (operator-invoked; never opportunity-severity).' }),
-  S({ id: 'service-manifest-check', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/service-manifest-check.ts <id>', notes: 'EM-OPS-002-R2 §1: launch-boundary policy CLI. Pure offline check (no network, no daemon start); invoked by manifest-gate.sh from daemonctl/launch-all/daemon-supervisor.' }),
+  S({ id: 'ops-health-report', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-report.ts', notes: 'EM-OPS-002-R1 §5 + R4 §2: one-shot operational health digest; reads data/ops-health.json + run/*.restarts + data/ops-health-events/. --notify sends warning/critical via TelegramAlerter (operator-invoked; never opportunity-severity). --notify is NOT in this entry allowedArgs (default []), so it is REFUSED by the general launch boundary (launch-all/daemonctl/supervisor/worker) — outbound messaging on an offline-only service requires separate explicit authorization not available through the gate; operators run the CLI with --notify directly (not via the daemon worker).' }),
+  S({ id: 'service-manifest-check', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/service-manifest-check.ts <id>', allowedArgs: ['all-runner'], notes: 'EM-OPS-002-R2 §1 + R4 §2: launch-boundary policy CLI. Pure offline check (no network, no daemon start); invoked by manifest-gate.sh from daemonctl/launch-all/daemon-supervisor. The only worker-launchable invocation is the self-check with the literal id `all-runner`; operator queries run the CLI directly (not through the daemon worker, so the gate is not involved).' }),
   S({ id: 'ops-health-record', serviceClass: 'offline-only', kind: 'cli', requiredEnv: [], startCommand: 'tsx packages/scanner/src/runners/ops-health-record.ts --service ID --event ...', notes: 'EM-OPS-002-R2 §3 + R3 §3 + R3-R2 §4: operator CLI sharing ONE implementation (lib/ops-health-cycle.ts) with the wired runner call sites: khype-timeseries collectOnce, limusd-monitor collectOnce, all-runner tick, command-handler poll pass record work cycles; khype-timeseries/limusd-monitor also record direct data-source results. Writers are APPEND-ONLY (data/ops-health-events/<id>.jsonl) — ops-health-report is the single state writer. Offline. Process-lifecycle cycles come from run/<name>.cycles (daemon-worker.sh).' }),
   S({ id: 'strategy-configs', serviceClass: 'offline-only', kind: 'library', requiredEnv: [], notes: 'Library (strategy config loader), not launchable.' }),
   S({ id: 'execution-simulator', serviceClass: 'offline-only', kind: 'library', requiredEnv: [], notes: 'Library (offline simulator), not launchable.' }),
@@ -117,7 +128,7 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
 
   // ── 3. messaging-command ──────────────────────────────────────────
   S({ id: 'telegram-listener', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], dataSources: ['telegram'], startCommand: 'pnpm --filter @edge/alerts listen', script: 'packages/alerts/src/listener.ts' }),
-  S({ id: 'command-handler', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: [], dataSources: ['telegram', 'hyperliquid-info', 'hyperevm-rpc', 'vooi'], startCommand: 'pnpm --filter @edge/scanner start:commands -- --loop', script: 'packages/scanner/src/runners/command-handler.ts', notes: 'Consumes /tmp/telegram-inbox.jsonl written by telegram-listener; start listener first.' }),
+  S({ id: 'command-handler', serviceClass: 'messaging-command', kind: 'daemon', requiredEnv: [], dataSources: ['telegram', 'hyperliquid-info', 'hyperevm-rpc', 'vooi'], startCommand: 'pnpm --filter @edge/scanner start:commands -- --loop', script: 'packages/scanner/src/runners/command-handler.ts', allowedArgs: ['--loop'], notes: 'Consumes /tmp/telegram-inbox.jsonl written by telegram-listener; start listener first. The general fleet launches this with --loop (the only permitted worker argument; EM-OPS-002-R4 §2).' }),
   S({ id: 'alerts-test', serviceClass: 'messaging-command', kind: 'cli', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], requiredAuthScopes: ['messaging:test-send'], excludedFromFreshStart: true, exclusionReason: 'Sends an outbound Telegram message; presence of Telegram credentials alone does NOT authorize an outbound send (EM-OPS-002-R2 §1). Requires explicit messaging:test-send scope; not in the fresh-start autorun profile.', startCommand: 'pnpm --filter @edge/alerts test', notes: 'Sends one test message; use with care outside test mocks. External messaging/write capability is separated from read-only operation: this service is never auto-started and is refused by the launch gate unless the messaging:test-send scope is explicitly granted.' }),
 
   // ── 4. paper-only ─────────────────────────────────────────────────
@@ -204,7 +215,7 @@ export interface LaunchVerdict {
   reasons: string[];
 }
 
-export function evaluateLaunch(id: string, auth: LaunchAuthorization, script?: string): LaunchVerdict {
+export function evaluateLaunch(id: string, auth: LaunchAuthorization, script?: string, args?: string[]): LaunchVerdict {
   const entry = getManifestEntry(id);
   if (!entry) return { allowed: false, serviceId: id, serviceClass: 'unclassified', reasons: ['unknown service — not present in the safe service manifest'] };
   const reasons: string[] = [];
@@ -258,6 +269,28 @@ export function evaluateLaunch(id: string, auth: LaunchAuthorization, script?: s
         if (owner) detail += ` — provided script belongs to ${owner.id} (${owner.serviceClass})`;
         reasons.push(detail);
       }
+    }
+  }
+
+  // Argument-vector binding (EM-OPS-002-R4 §2): when the caller supplies the
+  // argument vector it intends to pass to the child (every launch entry point
+  // does), it must EXACTLY equal the entry's allowedArgs (default []). This
+  // closes the execution-policy boundary: a capability requiring separate
+  // authorization — e.g. ops-health-report --notify, which constructs
+  // TelegramAlerter and sends outbound messages on an offline-only service —
+  // cannot become available merely by adding a command-line argument, because
+  // --notify is not in any entry's allowedArgs and the general launch
+  // boundary grants no scopes. Evaluated IN ADDITION to the class/script
+  // checks — a class or script refusal stands regardless of the arguments.
+  if (args !== undefined) {
+    const allowed = entry.allowedArgs ?? [];
+    const provided = args;
+    if (provided.length !== allowed.length || provided.some((a, i) => a !== allowed[i])) {
+      let detail = `argument vector not permitted: launch of ${id} is authorized only for args [${allowed.join(', ')}]; provided [${provided.join(', ')}]`;
+      if (provided.includes('--notify')) {
+        detail += ' — --notify enables outbound messaging on an offline-only service; requires separate explicit authorization not available through the general launch boundary';
+      }
+      reasons.push(detail);
     }
   }
 

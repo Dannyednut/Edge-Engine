@@ -51,7 +51,7 @@ recovery_pass() {
 
     # Launch-boundary enforcement (EM-OPS-002-R2 §1): never restart a
     # service the manifest refuses, even if it is listed in the fleet.
-    if ! manifest_check "$name" "$script" >/dev/null 2>&1; then
+    if ! manifest_check "$name" "$script" ${arg:+"$arg"} >/dev/null 2>&1; then
       echo "[$(date -Iseconds)] REFUSED: $name — launch not authorized by the service manifest; not restarted"
       continue
     fi

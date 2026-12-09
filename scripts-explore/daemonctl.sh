@@ -36,7 +36,7 @@ case "$cmd" in
     # Launch-boundary enforcement (EM-OPS-002-R2 §1): refuse to start any
     # service the safe manifest does not authorize. An explicit start of a
     # refused service is an error, not a silent skip.
-    verdict="$(manifest_check "$name" "$script")" || {
+    verdict="$(manifest_check "$name" "$script" "$@")" || {
       echo "$verdict"
       echo "REFUSED: $name — launch not authorized by the service manifest"
       exit 1

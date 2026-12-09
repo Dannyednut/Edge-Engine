@@ -19,12 +19,23 @@
 # daemon-supervisor.sh. Source this file; do not execute it.
 #
 # Testability seams (used by packages/scanner/test/daemon-lock.test.ts):
-#   EDGE_ENGINE_ROOT  — repo root (default: computed from this file)
 #   EDGE_RUN_DIR      — pid/lock/meta directory (default: $ROOT/run)
+#   EDGE_LOG_DIR      — log directory (default: $ROOT/logs)
+#   EDGE_DAEMON_LIST  — fleet list path (default: $ROOT/scripts-explore/daemons.list)
+#
+# EDGE_ENGINE_ROOT is NOT a testability seam and NOT overridable. It is
+# derived UNCONDITIONALLY from this file's deployed location
+# (<root>/scripts-explore/lib/daemon-lock.sh → <root>), so the caller's
+# process environment cannot repoint the policy evaluator (manifest-gate.sh
+# composes the evaluator path from EDGE_ENGINE_ROOT) or the worker/runtime
+# paths. The deterministic process tests isolate via a sandbox COPY of
+# scripts-explore whose daemon-lock.sh derives its OWN root from the copy's
+# location — no production override is needed and none exists.
+# (EM-OPS-002-R4 §1.)
 
 # Resolve repo root: lib lives in <root>/scripts-explore/lib/.
 _DAEMON_LOCK_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-EDGE_ENGINE_ROOT="${EDGE_ENGINE_ROOT:-$(cd "$_DAEMON_LOCK_LIB_DIR/../.." && pwd)}"
+EDGE_ENGINE_ROOT="$(cd "$_DAEMON_LOCK_LIB_DIR/../.." && pwd)"
 EDGE_RUN_DIR="${EDGE_RUN_DIR:-$EDGE_ENGINE_ROOT/run}"
 mkdir -p "$EDGE_RUN_DIR" 2>/dev/null || true
 

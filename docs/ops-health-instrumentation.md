@@ -50,19 +50,45 @@ nothing is lost permanently. The deterministic regression is H20 (four
 concurrent writer processes + two concurrent report runs → exact counts, no
 losses, no duplicates).
 
-## Launch authorization (R3-R2 §2/§3)
+## Launch authorization (R3-R2 §2/§3; R4 §1/§2)
 
 The deployed gate's policy evaluator is FIXED (repo tsx +
 `service-manifest-check.ts`) — no environment variable can replace, disable
-or repoint it; the gate fails closed when the evaluator is missing. Every
-launch entry point passes the caller-supplied SCRIPT to the evaluator, which
-enforces SCRIPT BINDING: an allowed service ID paired with any script other
-than the entry's canonical script is refused (and the verdict names the
-owning service when the script belongs to another manifest entry). The
-process-integrity tests isolate via a sandbox COPY of scripts-explore whose
-evaluator assignment is substituted with a runtime-generated stub (mode 0755,
-created in the tmp dir) — nothing allow-all is committed, and the deployed
-gate has no override seam.
+or repoint it; the gate fails closed when the evaluator is missing.
+`EDGE_ENGINE_ROOT` is derived UNCONDITIONALLY from the deployed
+`daemon-lock.sh` location (R4 §1), so a caller-supplied `EDGE_ENGINE_ROOT`
+in the process environment is ignored: it cannot repoint the evaluator or
+the worker/runtime paths. The B11 regression proves this by supplying a
+temporary alternate root containing a permissive fake evaluator and showing
+the deployed launch path still uses the real manifest and refuses a blocked
+service through every entry point.
+
+Every launch entry point passes the caller-supplied SCRIPT and the child
+ARGUMENT VECTOR to the evaluator. The evaluator enforces two bindings:
+
+- **Script binding** (R3-R2 §3): an allowed service ID paired with any script
+  other than the entry's canonical script is refused (and the verdict names
+  the owning service when the script belongs to another manifest entry).
+- **Argument-vector binding** (R4 §2): the caller-supplied argument vector
+  must EXACTLY equal the entry's `allowedArgs` (default `[]` — no extra
+  arguments). This closes the execution-policy boundary: a capability
+  requiring separate authorization cannot become available merely by adding
+  a command-line argument. In particular, `ops-health-report --notify`
+  (which constructs `TelegramAlerter` and sends outbound messages on an
+  `offline-only` service) is refused through the general launch boundary
+  because `--notify` is not in any entry's `allowedArgs`; the approved fleet
+  argument `command-handler --loop` is the only non-empty vector permitted,
+  and `service-manifest-check all-runner` is the only worker-launchable
+  self-check invocation. B12 pins the CLI matrix; B13 proves `--notify` is
+  refused through launch-all, `daemonctl start`, supervisor recovery and the
+  direct worker; B14 pins the deployed gate function's approval/drift
+  verdicts without spawning a real daemon.
+
+The process-integrity tests isolate via a sandbox COPY of scripts-explore
+whose evaluator assignment is substituted with a runtime-generated stub
+(mode 0755, created in the tmp dir) — nothing allow-all is committed, the
+sandbox derives its own root from its copied script locations, and the
+deployed gate has no override seam of any kind.
 
 ## CLI
 

@@ -37,7 +37,7 @@ import { evaluateLaunch, type LaunchAuthorization } from '../lib/service-manifes
 function main(): void {
   const args = process.argv.slice(2);
   if (args.length === 0 || args.includes('--help')) {
-    console.error('Usage: service-manifest-check <serviceId> [--scope SCOPE]... [--has-env KEY]... [--json]');
+    console.error('Usage: service-manifest-check <serviceId> [script] [--scope SCOPE]... [--has-env KEY]... [--json] -- [child-args...]');
     process.exit(args.includes('--help') ? 0 : 2);
   }
   const serviceId = args[0].startsWith('--') ? '' : args[0];
@@ -53,9 +53,17 @@ function main(): void {
 
   const scopes: string[] = [];
   const hasEnvKeys = new Set<string>();
-  // Start the flag walk PAST the consumed positional script (if any).
+  // Child argument vector: everything after a literal `--` separator. The
+  // shell gate always passes `--` (even when the child takes no arguments),
+  // so the bound vector is well-defined. Flags (--scope/--has-env/--json)
+  // are consumed before the separator; this keeps child args like `--loop`
+  // or `--notify` from being misread as checker flags (EM-OPS-002-R4 §2).
+  const childArgs: string[] = [];
+  let sawSeparator = false;
   for (let i = script !== undefined ? 1 : 0; i < rest.length; i++) {
     const a = rest[i];
+    if (sawSeparator) { childArgs.push(a); continue; }
+    if (a === '--') { sawSeparator = true; continue; }
     if (a === '--scope') {
       const v = rest[++i];
       if (!v) { console.error('ERROR: --scope requires a value'); process.exit(2); }
@@ -81,7 +89,10 @@ function main(): void {
     : (k) => process.env[k] !== undefined && process.env[k] !== '';
 
   const auth: LaunchAuthorization = { scopes, hasEnv };
-  const verdict = evaluateLaunch(serviceId, auth, script);
+  // Pass the child argument vector when the caller used the `--` separator
+  // (the shell gate always does); otherwise leave it undefined (id-only /
+  // id+script query mode, unchanged from before).
+  const verdict = evaluateLaunch(serviceId, auth, script, sawSeparator ? childArgs : undefined);
 
   if (asJson) {
     console.log(JSON.stringify(verdict));

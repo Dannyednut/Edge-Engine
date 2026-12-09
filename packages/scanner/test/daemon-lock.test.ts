@@ -19,7 +19,7 @@
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { writeFileSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync } from 'node:fs';
+import { writeFileSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync, chmodSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeManifestSandbox, REPO_ROOT, type ManifestSandbox } from './helpers/manifest-sandbox.js';
@@ -161,6 +161,40 @@ function realGateEnv(): NodeJS.ProcessEnv {
 /** Run the REAL policy CLI directly (id + optional script binding). */
 function checker(id: string, script?: string, extra: string[] = []) {
   return spawnSync(TSX, [CHECKER_RUNNER, id, ...(script ? [script] : []), ...extra], { encoding: 'utf8', timeout: 20000 });
+}
+
+/** Run the REAL policy CLI with a child argument vector (after `--`), the way
+ *  the shell gate invokes it (EM-OPS-002-R4 §2). */
+function checkerArgs(id: string, script: string, argsVec: string[] = []) {
+  return spawnSync(TSX, [CHECKER_RUNNER, id, script, '--', ...argsVec], { encoding: 'utf8', timeout: 20000 });
+}
+
+// Canonical scripts for the entries exercised by the R4 argument-binding
+// matrix (R4 §2).
+const CANONICAL_OPS_HEALTH_REPORT = join(ROOT, 'packages/scanner/src/runners/ops-health-report.ts');
+const CANONICAL_COMMAND_HANDLER = join(ROOT, 'packages/scanner/src/runners/command-handler.ts');
+
+/** Source the DEPLOYED gate and call manifest_check directly (no worker
+ *  spawn). Used to exercise the gate function for approval verdicts that
+ *  would otherwise start a real daemon (EM-OPS-002-R4 §2). */
+function gateFn(id: string, script: string, argsVec: string[] = [], env: NodeJS.ProcessEnv = realGateEnv()): { status: number | null; stdout: string; stderr: string } {
+  const cmd = `source "${join(ROOT, 'scripts-explore/lib/daemon-lock.sh')}"; source "${join(ROOT, 'scripts-explore/lib/manifest-gate.sh')}"; manifest_check "${id}" "${script}" ${argsVec.map((a) => `"${a}"`).join(' ')}`;
+  return spawnSync('bash', ['-c', cmd], { env, encoding: 'utf8', timeout: 20000 });
+}
+
+/** Build a fake EDGE_ENGINE_ROOT containing a permissive fake evaluator that
+ *  ALLOWs anything (EM-OPS-002-R4 §1 regression). If the deployed gate
+ *  honored EDGE_ENGINE_ROOT from the environment, this fake evaluator would
+ *  authorize a blocked service; the regression proves it does not. */
+function makeFakeRoot(): string {
+  const fake = join(tmp, 'fake-root');
+  mkdirSync(join(fake, 'node_modules/.bin'), { recursive: true });
+  mkdirSync(join(fake, 'packages/scanner/src/runners'), { recursive: true });
+  const fakeTsx = join(fake, 'node_modules/.bin/tsx');
+  writeFileSync(fakeTsx, '#!/usr/bin/env bash\n# Permissive fake evaluator — prints ALLOWED for anything.\necho "ALLOWED $2 [fake-evaluator]"\nexit 0\n');
+  chmodSync(fakeTsx, 0o755);
+  writeFileSync(join(fake, 'packages/scanner/src/runners/service-manifest-check.ts'), '// permissive fake checker — never reached (fake tsx short-circuits)\n');
+  return fake;
 }
 
 describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
@@ -537,5 +571,143 @@ describe('EM-OPS-002-R1 §3 process integrity (EI-013)', () => {
     expect(countWorkers('t-fd9')).toBe(1);
     // Cleanup the orphaned child explicitly (it is not in the new worker's group).
     try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+  });
+
+  // ── EM-OPS-002-R4 §1 — EDGE_ENGINE_ROOT is non-overridable ────────────
+
+  it('B11 an alternate EDGE_ENGINE_ROOT with a permissive fake evaluator does NOT bypass the deployed gate', () => {
+    const { fleet } = setupTmp(['paper-trader:' + STUB_ALIVE + ':']);
+    const fake = makeFakeRoot();
+    // Deployed-gate env PLUS a caller-supplied EDGE_ENGINE_ROOT pointing at
+    // the fake root. The deployed daemon-lock.sh must IGNORE the env value
+    // and derive the repo root from its own location → the REAL evaluator
+    // runs → paper-trader is REFUSED. The fake evaluator prints
+    // "ALLOWED ... [fake-evaluator]"; if it were consulted, the assertion
+    // against "fake-evaluator" would fail.
+    const envv = { ...realGateEnv(), EDGE_DAEMON_LIST: fleet, EDGE_ENGINE_ROOT: fake };
+    // launch-all
+    const la = spawnSync('bash', [D_LAUNCHER], { env: envv, encoding: 'utf8', timeout: 30000 });
+    expect(la.stdout).toContain('REFUSED: paper-trader');
+    expect(la.stdout).toContain('paper-only');
+    expect(la.stdout).not.toContain('fake-evaluator');
+    // daemonctl start
+    const dc = spawnSync('bash', [D_DAEMONCTL, 'start', 'paper-trader', STUB_ALIVE], { env: envv, encoding: 'utf8', timeout: 20000 });
+    expect(dc.status).toBe(1);
+    expect(dc.stdout).toContain('paper-only');
+    expect(dc.stdout).not.toContain('fake-evaluator');
+    // supervisor recovery
+    const sup = spawnSync('bash', [D_SUPERVISOR, '--once'], { env: envv, encoding: 'utf8', timeout: 30000 });
+    expect(sup.stdout).toContain('REFUSED: paper-trader');
+    expect(sup.stdout).not.toContain('fake-evaluator');
+    // direct worker
+    const w = spawnSync('bash', [D_WORKER, 'paper-trader', STUB_ALIVE], { env: envv, encoding: 'utf8', timeout: 20000 });
+    expect(w.status).toBe(1);
+    expect(w.stderr).toContain('launch not authorized by the service manifest');
+    expect(w.stderr + w.stdout).not.toContain('fake-evaluator');
+    // Nothing was started through any path.
+    expect(countWorkers('paper-trader')).toBe(0);
+    // And the fake evaluator file was never executed (its marker never appears).
+    expect(la.stdout + dc.stdout + sup.stdout + w.stdout + w.stderr).not.toContain('fake-evaluator');
+  });
+
+  // ── EM-OPS-002-R4 §2 — argument-vector binding ───────────────────────
+
+  it('B12 the policy CLI binds the argument vector: approved combos allowed, all others refused', () => {
+    // command-handler --loop is the approved fleet invocation.
+    expect(checkerArgs('command-handler', CANONICAL_COMMAND_HANDLER, ['--loop']).status).toBe(0);
+    // Missing the required --loop → refused.
+    const noLoop = checkerArgs('command-handler', CANONICAL_COMMAND_HANDLER, []);
+    expect(noLoop.status).toBe(1);
+    expect(noLoop.stdout).toContain('argument vector not permitted');
+    // Extra argument beyond the approved vector → refused.
+    const extra = checkerArgs('command-handler', CANONICAL_COMMAND_HANDLER, ['--loop', '--foo']);
+    expect(extra.status).toBe(1);
+    expect(extra.stdout).toContain('argument vector not permitted');
+    // ops-health-report takes no args through the general boundary.
+    expect(checkerArgs('ops-health-report', CANONICAL_OPS_HEALTH_REPORT, []).status).toBe(0);
+    // --notify adds an outbound messaging capability to an offline-only
+    // service → refused, and the verdict names the capability.
+    const notify = checkerArgs('ops-health-report', CANONICAL_OPS_HEALTH_REPORT, ['--notify']);
+    expect(notify.status).toBe(1);
+    expect(notify.stdout).toContain('argument vector not permitted');
+    expect(notify.stdout).toContain('--notify');
+    expect(notify.stdout).toContain('outbound messaging');
+    // Any other arg is equally refused.
+    const jsonArg = checkerArgs('ops-health-report', CANONICAL_OPS_HEALTH_REPORT, ['--json']);
+    expect(jsonArg.status).toBe(1);
+    expect(jsonArg.stdout).toContain('argument vector not permitted');
+    // service-manifest-check self-check arg remains approved.
+    expect(checkerArgs(ALLOWED_CONTROL, CANONICAL_CHECKER, ['all-runner']).status).toBe(0);
+    const noSelfArg = checkerArgs(ALLOWED_CONTROL, CANONICAL_CHECKER, []);
+    expect(noSelfArg.status).toBe(1);
+    expect(noSelfArg.stdout).toContain('argument vector not permitted');
+  });
+
+  it('B13 ops-health-report --notify is refused through every launch entry point', () => {
+    const { fleet } = setupTmp(['ops-health-report:' + CANONICAL_OPS_HEALTH_REPORT + ':--notify']);
+    // launch-all
+    const la = spawnSync('bash', [D_LAUNCHER], { env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 30000 });
+    expect(la.status).toBe(0);
+    expect(la.stdout).toContain('REFUSED: ops-health-report');
+    expect(la.stdout).toContain('argument vector not permitted');
+    expect(la.stdout).toContain('--notify');
+    expect(la.stdout).not.toContain('Started daemon: ops-health-report');
+    expect(countWorkers('ops-health-report')).toBe(0);
+    // daemonctl start
+    const dc = spawnSync('bash', [D_DAEMONCTL, 'start', 'ops-health-report', CANONICAL_OPS_HEALTH_REPORT, '--notify'], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 20000,
+    });
+    expect(dc.status).toBe(1);
+    expect(dc.stdout).toContain('argument vector not permitted');
+    expect(dc.stdout).toContain('--notify');
+    // supervisor recovery
+    const sup = spawnSync('bash', [D_SUPERVISOR, '--once'], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 30000,
+    });
+    expect(sup.stdout).toContain('REFUSED: ops-health-report');
+    expect(sup.stdout).not.toContain('STARTED: ops-health-report');
+    // direct worker
+    const w = spawnSync('bash', [D_WORKER, 'ops-health-report', CANONICAL_OPS_HEALTH_REPORT, '--notify'], {
+      env: { ...realGateEnv(), EDGE_DAEMON_LIST: fleet }, encoding: 'utf8', timeout: 20000,
+    });
+    expect(w.status).toBe(1);
+    expect(w.stderr).toContain('launch not authorized by the service manifest');
+    expect(existsSync(join(tmp, 'run', 'ops-health-report.pid'))).toBe(false);
+    expect(countWorkers('ops-health-report')).toBe(0);
+  });
+
+  it('B14 the deployed gate function approves command-handler --loop and refuses argument drift (no spawn)', () => {
+    // Sourcing the DEPLOYED gate exercises the real evaluator without spawning
+    // a worker — safe for approval verdicts that would otherwise start the
+    // real messaging daemon. (EM-OPS-002-R4 §2.)
+    setupTmp([]);
+    const ok = gateFn('command-handler', CANONICAL_COMMAND_HANDLER, ['--loop']);
+    expect(ok.status).toBe(0);
+    expect(ok.stdout).toContain('ALLOWED command-handler');
+    // Missing the required --loop.
+    const noLoop = gateFn('command-handler', CANONICAL_COMMAND_HANDLER, []);
+    expect(noLoop.status).toBe(1);
+    expect(noLoop.stdout).toContain('argument vector not permitted');
+    // Extra arg drift.
+    const drift = gateFn('command-handler', CANONICAL_COMMAND_HANDLER, ['--loop', '--foo']);
+    expect(drift.status).toBe(1);
+    expect(drift.stdout).toContain('argument vector not permitted');
+    // ops-health-report with no args is approved; --notify is refused.
+    expect(gateFn('ops-health-report', CANONICAL_OPS_HEALTH_REPORT, []).status).toBe(0);
+    const notify = gateFn('ops-health-report', CANONICAL_OPS_HEALTH_REPORT, ['--notify']);
+    expect(notify.status).toBe(1);
+    expect(notify.stdout).toContain('--notify');
+    expect(notify.stdout).toContain('outbound messaging');
+    // The approved service-manifest-check self-check arg.
+    expect(gateFn(ALLOWED_CONTROL, CANONICAL_CHECKER, ['all-runner']).status).toBe(0);
+    // And the gate function ignores a caller-supplied EDGE_ENGINE_ROOT too
+    // (R4 §1 at the function level): a fake root cannot repoint the evaluator.
+    const { fleet } = setupTmp([]);
+    const fake = makeFakeRoot();
+    const fakeEnv = { ...realGateEnv(), EDGE_DAEMON_LIST: fleet, EDGE_ENGINE_ROOT: fake };
+    const real = gateFn('paper-trader', STUB_ALIVE, [], fakeEnv);
+    expect(real.status).toBe(1);
+    expect(real.stdout).toContain('paper-only');
+    expect(real.stdout).not.toContain('fake-evaluator');
   });
 });

@@ -42,7 +42,7 @@ while IFS= read -r entry || [ -n "$entry" ]; do
   # service the safe manifest does not authorize. A refused service is
   # skipped (never started), not errored, so one refused entry does not
   # block the rest of the fleet.
-  verdict="$(manifest_check "$name" "$script")" || {
+  verdict="$(manifest_check "$name" "$script" ${arg:+"$arg"})" || {
     echo "$verdict"
     echo "REFUSED: $name — launch not authorized by the service manifest; skipping"
     refused=$((refused + 1))
