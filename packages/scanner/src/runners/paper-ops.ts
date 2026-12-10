@@ -82,7 +82,18 @@ const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
 const SCAN_INTERVAL_MS = Math.max(15_000, Number(process.env.PAPER_SCAN_INTERVAL_MS ?? 60_000) || 60_000);
 const STATE_PATH = process.env.PAPER_STATE_PATH ?? resolve(REPO_ROOT, 'data/paper/state-v1.json');
 const LEDGER_PATH = process.env.PAPER_LEDGER_PATH ?? resolve(REPO_ROOT, 'data/paper/decisions-v1.jsonl');
-const MAX_TICKS = Math.max(1, Number(process.env.PAPER_TICKS ?? 0) || 0); // 0 = run forever
+// PAPER_TICKS: N-tick run for smoke tests; absent/empty = run forever (0).
+// Fail-closed parse: a garbage value aborts rather than silently meaning "1".
+const MAX_TICKS = (() => {
+  const raw = process.env.PAPER_TICKS;
+  if (raw === undefined || raw.trim() === '') return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1 || !Number.isInteger(n)) {
+    console.error(`FATAL: invalid PAPER_TICKS "${raw}" (expected a positive integer, or unset to run forever)`);
+    process.exit(2);
+  }
+  return n;
+})();
 
 // ─── Fail-closed state I/O (repo-stable paths) ────────────────────────
 function loadPaperOpsState(): PaperOpsState | null {
