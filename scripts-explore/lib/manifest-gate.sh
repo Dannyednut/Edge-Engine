@@ -48,9 +48,54 @@ manifest_check() {
   local script="${2:-}"
   shift 2 || true
   # "$@" is now the child argument vector (possibly empty).
+  #
+  # ALWAYS the GENERAL profile (EM-OPS-003-R1 §2): this function never reads
+  # paper-mode environment variables — a caller-supplied EDGE_PAPER_LAUNCH=1
+  # is ignored here, so daemonctl, launch-all, the supervisor and the direct
+  # worker cannot select the paper profile by inheritance. The paper profile
+  # is reachable ONLY through manifest_check_paper below, which is called
+  # only by launch-paper.sh (and by the worker's fresh paper-auth artifact
+  # revalidation).
   if [ ! -x "${MANIFEST_CHECK_EVAL[0]}" ]; then
     echo "REFUSED ${name} [gate-error] — policy evaluator not found at ${MANIFEST_CHECK_EVAL[0]}; cannot verify launch authorization (fail-closed)"
     return 1
   fi
   "${MANIFEST_CHECK_EVAL[@]}" "$name" "$script" -- "$@"
+}
+
+# DEDICATED paper-profile verdict (EM-OPS-003 §3, as corrected by R1 §2).
+# Called ONLY by launch-paper.sh (fleet verdicts) and by the worker's
+# paper-auth artifact revalidation — never by the general launch/control
+# paths, and never selected through the environment.
+manifest_check_paper() {
+  local name="$1"
+  local script="${2:-}"
+  shift 2 || true
+  if [ ! -x "${MANIFEST_CHECK_EVAL[0]}" ]; then
+    echo "REFUSED ${name} [gate-error] — policy evaluator not found at ${MANIFEST_CHECK_EVAL[0]}; cannot verify launch authorization (fail-closed)"
+    return 1
+  fi
+  "${MANIFEST_CHECK_EVAL[@]}" "$name" "$script" --profile paper -- "$@"
+}
+
+# Paper launch authorization artifact (EM-OPS-003-R1 §2): launch-paper.sh
+# writes run/paper-launch-auth.<name>.json immediately before starting a
+# paper service. A worker whose GENERAL verdict refused may re-run the paper
+# profile ONLY when this artifact exists, is fresh (written within the last
+# PAPER_AUTH_TTL_MIN minutes), and names this service. The artifact is
+# created by the dedicated launcher as part of its own invocation — it
+# cannot be supplied through the caller's environment — so an inherited
+# EDGE_PAPER_LAUNCH=1 (or any env var) can no longer switch a general
+# control path onto the paper profile. Forgery would require deliberately
+# creating the exact file inside run/ within the TTL window, which is
+# outside the accidental-inheritance threat model this closes (and any such
+# forgery still passes through the real evaluatePaperLaunch verdict).
+PAPER_AUTH_TTL_MIN=2
+paper_launch_auth_valid() {
+  local name="$1"
+  local auth="$EDGE_RUN_DIR/paper-launch-auth.${name}.json"
+  [ -f "$auth" ] || return 1
+  # Freshness: mtime within PAPER_AUTH_TTL_MIN minutes.
+  [ -n "$(find "$auth" -mmin -"${PAPER_AUTH_TTL_MIN}" 2>/dev/null)" ] || return 1
+  return 0
 }

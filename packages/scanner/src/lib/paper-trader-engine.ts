@@ -294,15 +294,17 @@ export interface ScanResult {
 }
 
 // ─── Constants ────────────────────────────────────────────────────────
-
-const ARB_NOTIONAL = 5000;
-const FUNDING_NOTIONAL = 5000;
-const MAX_ARBS_PER_SCAN = 3;
-const MAX_FUNDING_PER_SCAN = 3;
-const MIN_SPREAD_PCT = 0.5;
-const MIN_ERODED_SPREAD_PCT = 0.3;
-const MIN_FUNDING_APR = 70;
-const MAX_FUNDING_APR = 120;
+// Exported (EM-OPS-003 §2) so the paper-operations bridge reuses the SAME
+// scan caps and opportunity bands as this engine instead of re-deriving
+// them — paper fills are bounded by the identical economics.
+export const ARB_NOTIONAL = 5000;
+export const FUNDING_NOTIONAL = 5000;
+export const MAX_ARBS_PER_SCAN = 3;
+export const MAX_FUNDING_PER_SCAN = 3;
+export const MIN_SPREAD_PCT = 0.5;
+export const MIN_ERODED_SPREAD_PCT = 0.3;
+export const MIN_FUNDING_APR = 70;
+export const MAX_FUNDING_APR = 120;
 
 // ─── Factory ──────────────────────────────────────────────────────────
 

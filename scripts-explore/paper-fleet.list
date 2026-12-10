@@ -1,0 +1,11 @@
+# paper-fleet.list — the DEDICATED paper-operations fleet (EM-OPS-003 §3).
+#
+# Format: name:script:arg  (same convention as daemons.list; arg may be empty).
+#
+# This list contains ONLY paperOps-marked manifest entries. It is read
+# exclusively by launch-paper.sh (which sets EDGE_PAPER_LAUNCH=1 so the gate
+# runs the checker's `--profile paper` verdict); the general fleet list
+# (daemons.list) must NOT contain paper services, and launch-all/supervisor
+# never see this file. Paper operations are never part of the general
+# fresh-start profile.
+paper-ops:packages/scanner/src/runners/paper-ops.ts:
