@@ -7,15 +7,22 @@
 #     (paper-fleet.list, derived from the script's own location — the same
 #     BASH_SOURCE derivation daemon-lock.sh uses for the repo root), never
 #     the general daemons.list, and never from the caller's environment.
-#   - It exports EDGE_PAPER_LAUNCH=1, so manifest_check runs the checker
-#     with `--profile paper`: evaluatePaperLaunch authorizes ONLY manifest
+#   - Its fleet verdicts run through manifest_check_paper (the checker's
+#     `--profile paper`): evaluatePaperLaunch authorizes ONLY manifest
 #     entries explicitly marked paperOps:true and refuses every other
 #     service class (external-read-only, messaging-command,
-#     restricted-execution, disabled-suppressed, unclassified).
-#   - It SANITIZES the child environment before spawning: live-execution
-#     credentials/flags (signer keys, order-placement tokens, AUTO_EXECUTE)
-#     are removed so no live execution capability is obtainable through the
-#     paper launch path, even if present in the caller's shell.
+#     restricted-execution, disabled-suppressed, unclassified). The paper
+#     profile is selected HERE, explicitly — never through an environment
+#     variable, which every general path ignores (R1 §2).
+#   - Before starting a paper service it writes a FRESH paper-launch-auth
+#     artifact that the worker's revalidation requires — again not an env
+#     var.
+#   - It SANITIZES its own environment before spawning: live-execution
+#     credentials/flags (signer keys, the VOOI order-placement token,
+#     AUTO_EXECUTE) are removed so no live execution capability is obtainable
+#     through the paper launch path, even if present in the caller's shell.
+#     The runner additionally re-scrubs its runtime env after config loading
+#     and constructs its VOOI client token-free (R1 §2).
 #   - Duplicate-worker protection reuses the daemon infrastructure
 #     (daemon_ensure_running lifetime flock + pid files). Restart recovery
 #     and dedup of signal/accounting events are handled inside the paper
@@ -57,6 +64,7 @@ PAPER_LIVE_ENV_VARS=(
   VOOI_API_TOKEN          # authorizes placeArbitrageOrder / cancelArbitrageOrder / createBot
   AUTO_EXECUTE            # funding-combined-runner live-execution flag
   DRY_RUN                 # execution-mode flag: must be absent, not merely true
+  EDGE_EXECUTION_AUTH     # execution authorization scope material
 )
 paper_sanitize_env() {
   local v
@@ -86,11 +94,9 @@ if [ "${1:-}" = "--stop" ]; then
   exit 0
 fi
 
-echo "[paper-launch] dedicated paper-only launch path (EDGE_PAPER_LAUNCH=1)"
+echo "[paper-launch] dedicated paper-only launch path"
 echo "[paper-launch] paper fleet list: $PAPER_FLEET_LIST"
-# The ONLY place EDGE_PAPER_LAUNCH is ever set: the dedicated paper launch
-# path selects the checker's paper profile for every gate verdict below.
-export EDGE_PAPER_LAUNCH=1
+echo "[paper-launch] paper profile is selected HERE only — not via any environment variable"
 paper_sanitize_env
 GATE_ONLY="${PAPER_LAUNCH_GATE_ONLY:-}"
 
@@ -105,9 +111,10 @@ while IFS= read -r entry; do
   arg="${rest#*:}"
   [ "$arg" = "$rest" ] && arg=""
 
-  # Paper-profile gate: only paperOps-marked entries pass. A refused entry
-  # aborts the paper launch (fail-closed — no partial paper fleet).
-  verdict="$(manifest_check "$name" "$script" ${arg:+"$arg"})" || {
+  # Paper-profile gate: only paperOps-marked entries pass. The paper profile
+  # is selected HERE (manifest_check_paper) — never via the environment; a
+  # refused entry aborts the paper launch (fail-closed — no partial fleet).
+  verdict="$(manifest_check_paper "$name" "$script" ${arg:+"$arg"})" || {
     echo "$verdict"
     echo "REFUSED: $name — the paper launch path authorizes ONLY paperOps-marked manifest entries; paper launch aborted"
     refused=$((refused + 1))
@@ -119,6 +126,12 @@ while IFS= read -r entry; do
     started=$((started + 1))
     continue
   fi
+
+  # Fresh paper-auth artifact for THIS service — the worker's revalidation
+  # accepts the paper profile ONLY on this artifact (never via env).
+  mkdir -p "$EDGE_RUN_DIR"
+  AUTH="$EDGE_RUN_DIR/paper-launch-auth.${name}.json"
+  printf '{"service":"%s","launcherPid":%s,"ts":"%s"}\n' "$name" "$$" "$(date -Iseconds)" > "$AUTH"
 
   if daemon_ensure_running "$name" "$script" ${arg:+"$arg"}; then
     echo "RUNNING: $name (paper-only path; pid $(daemon_recorded_pid "$name" 2>/dev/null || echo '?'))"

@@ -38,11 +38,31 @@ ARGS=("$@")
 # must not become an alternate launch route around the service policy. The
 # check runs before any lock is taken or pid/meta written; a refused worker
 # leaves no state behind.
-verdict="$(manifest_check "$NAME" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"})" || {
+#
+# Paper-profile revalidation (EM-OPS-003-R1 §2): the GENERAL verdict is
+# authoritative for every worker launch. The ONLY exception is the dedicated
+# paper path: when launch-paper.sh wrote a FRESH paper-launch-auth artifact
+# for this exact service moments ago, the worker re-runs the paper-profile
+# verdict (manifest_check_paper). An inherited EDGE_PAPER_LAUNCH=1 (or any
+# environment variable) can NOT select the paper profile here — the gate
+# ignores that variable everywhere.
+worker_refused() {
   echo "REFUSED: $NAME — launch not authorized by the service manifest; worker exiting" >&2
-  echo "$verdict" >&2
+  echo "$1" >&2
   exit 1
 }
+if ! verdict="$(manifest_check "$NAME" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"})"; then
+  if paper_launch_auth_valid "$NAME"; then
+    # Fresh dedicated-launcher artifact for THIS service → paper-profile recheck.
+    if ! verdict="$(manifest_check_paper "$NAME" "$SCRIPT" ${ARGS[@]+"${ARGS[@]}"})"; then
+      echo "REFUSED: $NAME — a fresh paper-launch-auth artifact exists but the paper-profile verdict refused" >&2
+      worker_refused "$verdict"
+    fi
+    printf '[%s] [paper-worker] %s revalidated under the paper profile via fresh paper-launch-auth artifact\n' "$(date -Iseconds)" "$NAME"
+  else
+    worker_refused "$verdict"
+  fi
+fi
 
 LOG_DIR="${EDGE_LOG_DIR:-$EDGE_ENGINE_ROOT/logs}"
 mkdir -p "$LOG_DIR" "$EDGE_RUN_DIR"

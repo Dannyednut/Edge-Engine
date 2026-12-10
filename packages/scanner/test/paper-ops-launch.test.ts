@@ -1,23 +1,32 @@
 /**
- * paper-ops-launch.test.ts — EM-OPS-003 §6 isolation validation:
- * no live-order/signing path reachable from paper mode; the dedicated
- * paper-only launch authorization; the general/paper profile disjointness.
+ * paper-ops-launch.test.ts — EM-OPS-003-R1 §2 isolation validation:
+ *  - the dedicated paper-only launch authorization (evaluatePaperLaunch) and
+ *    its CLI profile are reachable ONLY through the dedicated launcher;
+ *  - EVERY general launch/control path (daemonctl, launch-all, supervisor
+ *    recovery, direct worker invocation) refuses paper-ops EVEN WHEN the
+ *    caller supplies EDGE_PAPER_LAUNCH=1 (the gate ignores the variable);
+ *  - the worker accepts the paper profile only on a FRESH paper-launch-auth
+ *    artifact written by the dedicated launcher (never via env);
+ *  - the paper runtime cannot be re-armed through configuration loading
+ *    (fake .env with an order token + signer keys → rehydrated by loadConfig,
+ *    then scrubbed; the VOOI client is constructed token-free);
+ *  - the read-only adapter safeguard is preserved.
  *
- * The launch-path tests run SANDBOX COPIES of scripts-explore whose
+ * Launch-path tests run SANDBOX COPIES of scripts-explore whose
  * MANIFEST_CHECK_EVAL assignment is substituted with the REAL evaluator
  * (repo tsx + repo checker) — the same substitution mechanism the
- * process-integrity suite uses, but keeping the real policy so the paper
- * profile verdicts are genuine. Nothing is spawned (gate-only preview mode);
- * no network, no daemons.
+ * process-integrity suite uses, keeping the real policy so the paper-profile
+ * verdicts are genuine. Nothing is spawned (gate-only mode); no network.
  */
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, cpSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, cpSync, utimesSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluatePaperLaunch, evaluateLaunch } from '../src/lib/service-manifest.js';
 import { createVooiReadAdapter } from '../src/lib/paper-ops-bridge.js';
+import { preparePaperRuntime, MAX_TICKS } from '../src/runners/paper-ops.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..', '..');
@@ -25,42 +34,22 @@ const TSX = join(ROOT, 'node_modules/.bin/tsx');
 const CHECKER_RUNNER = join(ROOT, 'packages/scanner/src/runners/service-manifest-check.ts');
 const CANONICAL_PAPER_OPS = join(ROOT, 'packages/scanner/src/runners/paper-ops.ts');
 
+// Importing the runner module must NOT start the service (isMain guard).
+expect(MAX_TICKS).toBeDefined();
+
 let tmp: string;
 function setup(): string {
   if (!tmp) {
     tmp = mkdtempSync(join(tmpdir(), 'paper-ops-launch-'));
-    process.env.__PAPER_TMP = tmp; // for afterAll-less cleanup visibility
   }
   return tmp;
 }
 
-/** The real-gate env for the DEPLOYED checker (offline policy CLI only). */
+/** The real-gate env for the DEPLOYED scripts (offline policy CLI only). */
 function realGateEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const t = setup();
   return { ...process.env, EDGE_RUN_DIR: join(t, 'run'), EDGE_LOG_DIR: join(t, 'logs'), ...extra };
 }
-
-describe('EM-OPS-003 §3/§6 — no live-order or signing path is reachable from paper mode', () => {
-  it('the read-only VOOI adapter carries exactly one own property and no order methods', () => {
-    const adapter = createVooiReadAdapter({ scanArbitrage: async () => ({ items: [] }) });
-    const keys = Object.keys(adapter);
-    expect(keys).toEqual(['scanArbitrage']);
-    for (const tok of ['placeArbitrageOrder', 'cancelArbitrageOrder', 'createBot']) {
-      expect(keys.includes(tok), `adapter must not expose ${tok}`).toBe(false);
-      expect(adapter.name === undefined || typeof adapter.name === 'string').toBe(true);
-      expect((adapter as unknown as Record<string, unknown>)[tok]).toBeUndefined();
-    }
-  });
-
-  it('paper strategy wiring accepts the narrowed slice (order methods structurally unnecessary)', () => {
-    // The narrowing is enforced by the TYPE system (Pick<…> in
-    // PerpFundingStrategy's constructor); this runtime check asserts the
-    // object the strategy receives is the adapter (one own property).
-    const adapter = createVooiReadAdapter({ scanArbitrage: async () => ({ items: [] }) });
-    const vooi: Pick<typeof adapter, 'scanArbitrage'> = adapter;
-    expect(Object.keys(vooi)).toEqual(['scanArbitrage']);
-  });
-});
 
 describe('EM-OPS-003 §3 — the dedicated paper launch authorization (evaluatePaperLaunch)', () => {
   const auth = { scopes: [], hasEnv: () => true };
@@ -100,7 +89,122 @@ describe('EM-OPS-003 §3 — the dedicated paper launch authorization (evaluateP
   });
 });
 
-describe('EM-OPS-003 §6 — the deployed checker enforces the paper profile (real CLI)', () => {
+describe('R1 §2 — general launch/control paths CANNOT reach the paper profile (env bypass dead)', () => {
+  it('`EDGE_PAPER_LAUNCH=1 daemonctl start paper-ops` is REFUSED by the deployed control path', () => {
+    const t = setup();
+    const r = spawnSync('bash', [join(ROOT, 'scripts-explore/daemonctl.sh'), 'start', 'paper-ops', CANONICAL_PAPER_OPS], {
+      env: realGateEnv({ EDGE_PAPER_LAUNCH: '1', EDGE_ENGINE_ROOT: ROOT }),
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('REFUSED: paper-ops');
+    expect(r.stdout).toContain('paper-only service');
+  });
+
+  it('`EDGE_PAPER_LAUNCH=1 launch-all-daemons.sh` with paper-ops injected into the fleet is REFUSED', () => {
+    const t = setup();
+    const fleet = join(t, 'attack-fleet.list');
+    writeFileSync(fleet, 'paper-ops:packages/scanner/src/runners/paper-ops.ts:\n');
+    const r = spawnSync('bash', [join(ROOT, 'scripts-explore/launch-all-daemons.sh')], {
+      env: realGateEnv({ EDGE_PAPER_LAUNCH: '1', EDGE_DAEMON_LIST: fleet, EDGE_ENGINE_ROOT: ROOT }),
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    expect(r.stdout).toContain('REFUSED: paper-ops');
+    expect(r.stdout).not.toContain('STARTED: paper-ops');
+    expect(r.stdout).not.toContain('RUNNING: paper-ops');
+  });
+
+  it('`EDGE_PAPER_LAUNCH=1 daemon-supervisor.sh --once` recovery REFUSES paper-ops', () => {
+    const t = setup();
+    const fleet = join(t, 'recovery-fleet.list');
+    writeFileSync(fleet, 'paper-ops:packages/scanner/src/runners/paper-ops.ts:\n');
+    const r = spawnSync('bash', [join(ROOT, 'scripts-explore/daemon-supervisor.sh'), '--once'], {
+      env: realGateEnv({ EDGE_PAPER_LAUNCH: '1', EDGE_DAEMON_LIST: fleet, EDGE_ENGINE_ROOT: ROOT }),
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    expect(r.stdout).toContain('REFUSED: paper-ops');
+    expect(r.stdout).not.toContain('STARTED: paper-ops');
+  });
+
+  it('direct worker invocation with EDGE_PAPER_LAUNCH=1 is REFUSED (no auth artifact)', () => {
+    setup();
+    const r = spawnSync('bash', [join(ROOT, 'scripts-explore/daemon-worker.sh'), 'paper-ops', CANONICAL_PAPER_OPS], {
+      env: realGateEnv({ EDGE_PAPER_LAUNCH: '1', EDGE_ENGINE_ROOT: ROOT }),
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('REFUSED: paper-ops');
+    // No worker state was left behind by the refused worker (gate runs
+    // before any lock or pid file is claimed).
+    expect(existsSync(join(setup(), 'run', 'paper-ops.pid'))).toBe(false);
+  });
+
+  it('the worker accepts the paper profile ONLY on a FRESH paper-launch-auth artifact (revalidation, same code path as daemon-worker.sh)', () => {
+    const t = setup();
+    const runDir = join(t, 'run');
+    mkdirSync(runDir, { recursive: true });
+    const authFile = join(runDir, 'paper-launch-auth.paper-ops.json');
+    writeFileSync(authFile, JSON.stringify({ service: 'paper-ops', launcherPid: process.pid, ts: new Date().toISOString() }));
+    const snippet = [
+      'set -u',
+      `export EDGE_ENGINE_ROOT="${ROOT}"`,
+      `export EDGE_RUN_DIR="${runDir}"`,
+      `source "${join(ROOT, 'scripts-explore/lib/manifest-gate.sh')}"`,
+      // Step 1 — the GENERAL verdict refuses paper-ops (env cannot help):
+      'general_verdict="$(manifest_check paper-ops "$1")" && { echo "UNEXPECTED-ALLOWED"; exit 3; }',
+      'echo "general: $general_verdict"',
+      // Step 2 — the artifact check passes only while fresh:
+      'if paper_launch_auth_valid paper-ops; then echo "artifact: valid"; else echo "artifact: invalid"; exit 4; fi',
+      // Step 3 — the paper-profile verdict authorizes exactly the canonical launch:
+      'paper_verdict="$(manifest_check_paper paper-ops "$1")" || { echo "paper: $paper_verdict"; exit 5; }',
+      'echo "paper: $paper_verdict"',
+    ].join('\n');
+    const r = spawnSync('bash', ['-c', snippet, '--', CANONICAL_PAPER_OPS], {
+      env: realGateEnv({ EDGE_PAPER_LAUNCH: '1' }), // even WITH the env var present, the gate ignores it
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('general: REFUSED paper-ops');
+    expect(r.stdout).toContain('artifact: valid');
+    expect(r.stdout).toContain('paper: ALLOWED paper-ops');
+  });
+
+  it('a STALE paper-launch-auth artifact does not re-arm the worker (TTL expiry)', () => {
+    const t = setup();
+    const runDir = join(t, 'run');
+    mkdirSync(runDir, { recursive: true });
+    const authFile = join(runDir, 'paper-launch-auth.paper-ops.json');
+    writeFileSync(authFile, JSON.stringify({ service: 'paper-ops', ts: 'old' }));
+    const old = new Date(Date.now() - 10 * 60 * 1000); // 10 min ago > 2 min TTL
+    utimesSync(authFile, old, old);
+    const snippet = [
+      'set -u',
+      `export EDGE_ENGINE_ROOT="${ROOT}"`,
+      `export EDGE_RUN_DIR="${runDir}"`,
+      `source "${join(ROOT, 'scripts-explore/lib/manifest-gate.sh')}"`,
+      'manifest_check paper-ops "$1" >/dev/null 2>&1 && { echo "UNEXPECTED-ALLOWED"; exit 3; }',
+      'if paper_launch_auth_valid paper-ops; then echo "artifact: valid"; exit 4; else echo "artifact: expired"; fi',
+    ].join('\n');
+    const r = spawnSync('bash', ['-c', snippet, '--', CANONICAL_PAPER_OPS], {
+      env: realGateEnv({ EDGE_PAPER_LAUNCH: '1' }),
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('artifact: expired');
+  });
+});
+
+describe('R1 §2 — the deployed checker enforces the paper profile (real CLI)', () => {
   function checker(extraArgs: string[]) {
     return spawnSync(TSX, [CHECKER_RUNNER, ...extraArgs], { encoding: 'utf8', timeout: 20000 });
   }
@@ -135,7 +239,7 @@ describe('EM-OPS-003 §6 — the deployed checker enforces the paper profile (re
   });
 });
 
-describe('EM-OPS-003 §3/§6 — the dedicated launcher: env sanitization + paper-profile gate (sandbox copies, gate-only)', () => {
+describe('R1 §2 — the dedicated launcher (sandbox copies, gate-only): sanitizer + paper gate', () => {
   /** Copy scripts-explore and point the copy's evaluator at the REAL repo checker. */
   function sandboxLauncher(): { sb: string; launcher: string } {
     const t = setup();
@@ -171,7 +275,7 @@ describe('EM-OPS-003 §3/§6 — the dedicated launcher: env sanitization + pape
     for (const v of ['AGENT_HYPE_PRIVKEY', 'VOOI_API_TOKEN', 'AUTO_EXECUTE', 'DRY_RUN', 'SOLANA_PRIVATE_KEY']) {
       expect(r.stdout).toContain(`sanitized live-execution env: unset ${v}`);
     }
-    expect(r.stdout).toContain('EDGE_PAPER_LAUNCH=1');
+    expect(r.stdout).toContain('paper profile is selected HERE only');
     expect(r.stdout).toContain('ALLOWED paper-ops');
     expect(r.stdout).toContain('GATE-ONLY verdict: paper-ops');
     expect(r.stdout).toContain('gate-only preview: 1 paper fleet entry(ies) authorized (nothing started)');
@@ -217,6 +321,57 @@ describe('EM-OPS-003 §3/§6 — the dedicated launcher: env sanitization + pape
     expect(r.stdout).toContain('ALLOWED paper-ops');
     expect(r.stdout).not.toContain('gate-error');
     expect(r.stdout).not.toContain('/tmp/attacker-fleet.list');
+  });
+});
+
+describe('R1 §2 — fake .env: config rehydration cannot re-arm the paper runtime', () => {
+  it('loadConfig rehydrates an order token + signer keys from a fake .env, and preparePaperRuntime scrubs them from process.env', () => {
+    const t = setup();
+    const fakeRoot = join(t, 'fake-repo');
+    mkdirSync(join(fakeRoot, 'config'), { recursive: true });
+    cpSync(join(ROOT, 'config/chains.toml'), join(fakeRoot, 'config/chains.toml'));
+    cpSync(join(ROOT, 'config/strategies.toml'), join(fakeRoot, 'config/strategies.toml'));
+    writeFileSync(join(fakeRoot, '.env'), [
+      'VOOI_API_TOKEN=rehydrated-order-token',
+      'AGENT_HYPE_PRIVKEY=rehydrated-signer',
+      'EDGE_EXECUTION_AUTH=rehydrated-scope',
+      'KEEP_ME=config-only-var',
+    ].join('\n'));
+
+    // Start clean: the test process env must not already carry these.
+    delete process.env.VOOI_API_TOKEN;
+    delete process.env.AGENT_HYPE_PRIVKEY;
+    delete process.env.EDGE_EXECUTION_AUTH;
+    delete process.env.KEEP_ME;
+
+    const cfg = preparePaperRuntime(fakeRoot);
+
+    // loadConfig DID rehydrate the secrets (proving the vector exists):
+    expect(cfg.apis.vooi.apiToken).toBe('rehydrated-order-token');
+    // ...and the runtime preparation scrubbed them from the process env —
+    // the paper runtime carries no order token and no signer capability.
+    expect(process.env.VOOI_API_TOKEN).toBeUndefined();
+    expect(process.env.AGENT_HYPE_PRIVKEY).toBeUndefined();
+    expect(process.env.EDGE_EXECUTION_AUTH).toBeUndefined();
+    // Non-execution configuration survives the scrub.
+    expect(process.env.KEEP_ME).toBe('config-only-var');
+    // Cleanup: do not leak the rehydrated vars into other tests.
+    delete process.env.KEEP_ME;
+  });
+
+  it('the runner source never passes an order token into the VOOI client and never reads cfg.apis.vooi', () => {
+    const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const code = strip(readFileSync(join(ROOT, 'packages/scanner/src/runners/paper-ops.ts'), 'utf8'));
+    expect(code.includes('apiToken')).toBe(false);
+    expect(code.includes('cfg.apis.vooi')).toBe(false);
+    expect(code.includes('new VooiClient({})')).toBe(true);
+    expect(code.includes('preparePaperRuntime')).toBe(true);
+  });
+
+  it('the read-only VOOI adapter safeguard is preserved (one own property, no order methods)', () => {
+    const adapter = createVooiReadAdapter({ scanArbitrage: async () => ({ items: [], total: 0 }) });
+    expect(Object.keys(adapter)).toEqual(['scanArbitrage']);
+    expect((adapter as unknown as Record<string, unknown>)['placeArbitrageOrder']).toBeUndefined();
   });
 });
 

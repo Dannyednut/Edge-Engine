@@ -1,45 +1,61 @@
 /**
- * paper-ops.ts — Paper-operating service (EM-OPS-003).
+ * paper-ops.ts — Paper-operating service (EM-OPS-003; corrected R1 §1–§5).
  * ─────────────────────────────────────────────────────────────────────
  * Runs the FIRST paper-eligible strategy set through the dedicated
- * paper-only path:
+ * paper-only path, in OBSERVATION MODE by default (R1 operating
+ * restrictions: fills stay disabled until the corrected criteria are
+ * reviewed).
  *
  *   - Reuses the EXISTING strategy implementation (`PerpFundingStrategy`)
  *     and its config from strategy-configs.ts — no strategy is
  *     reimplemented and no separate scanner exists. Market data is the
  *     same read-only Sharpe/VOOI transport all-runner already uses
- *     (EM-OPS-003 §4 permits exactly this; no new providers/venues/jobs).
+ *     (no new providers/venues/jobs).
  *   - Reuses paper-trader-accounting.ts (fees, slippage, funding carry,
  *     capital gates, opportunity cooldown) and the engine's scan caps via
  *     the paper-ops-bridge. NO passive-yield crediting exists in this
- *     service: the state's HLP/kHYPE yield sources are zero-capital and
- *     unverified, so unverified yield credits are structurally excluded
- *     from paper performance and the PR #19 kHYPE suppression stays intact.
- *   - Writes a dedicated paper ledger — `data/paper/decisions-v1.jsonl`
- *     (append-only decision events) + `data/paper/state-v1.json` (atomic
- *     snapshot). The PnlDb (live executed-trade accounting with risk
- *     guards) is deliberately NOT used as the paper ledger (EM-OPS-003 §2).
- *     All paths are repository-stable; nothing is written to legacy
- *     scratch locations.
- *   - Isolation (EM-OPS-003 §3): this file contains no order-placement,
- *     signing, wallet or on-chain code and imports no executor module.
- *     The strategy receives a read-only VOOI adapter (bridge) whose only
- *     own property is `scanArbitrage` — the live order methods of
- *     VooiClient (`placeArbitrageOrder`, `cancelArbitrageOrder`,
- *     `createBot`) are never referenced here and structurally unreachable
- *     from the strategy. The full VooiClient instance exists only inside
- *     `main()` as the backing transport of that adapter.
- *   - Duplicate protection: single-instance via the daemon-worker lifetime
- *     flock (launch path), exact-signal dedup via deterministic event IDs,
- *     per-opportunity cooldown via the reused opportunityHistory, and an
- *     open-position exposure cap. Restart recovery is fail-closed
- *     (validateState on load; corrupt/invalid state aborts with a
- *     diagnostic copy, never silently replaced).
- *   - Health: one ops-health work cycle per tick (+ data-source results),
- *     so `run/paper-ops.cycles` and `data/ops-health-events/` show the
- *     service is alive and working. The general fleet list does NOT
- *     contain this service — it starts ONLY through the dedicated paper
- *     launch path (scripts-explore/launch-paper.sh, EDGE_PAPER_LAUNCH=1).
+ *     service (zero-capital unverified HLP/kHYPE sources; PR #19 kHYPE
+ *     suppression intact).
+ *   - FILL ELIGIBILITY (R1 §1): a simulated fill requires execution
+ *     EVIDENCE — a matched current VOOI pair for the asset and ordered
+ *     venue pair, valid per-leg quotes, venue-native depth/slippage
+ *     inputs, and a server-provided quote timestamp. `vooiExecutable`
+ *     (venue-list membership) alone never fills; aggregate open interest
+ *     is never treated as order-book depth. The strategy does not emit
+ *     such evidence today, so every real signal is observation/unfilled
+ *     with the concrete reason. Additionally `PAPER_FILLS_ENABLED`
+ *     defaults to OFF (fail-closed parse) — the service runs
+ *     observation-only until re-review.
+ *   - PROVIDER HEALTH (R1 §5): Sharpe and VOOI call outcomes are observed
+ *     separately (bridge observeProviders wrappers) and recorded as
+ *     separate data-source results — a successful tick never implies
+ *     every provider succeeded.
+ *   - PERSISTENCE (R1 §3): crash-consistent append-first protocol. Decision
+ *     events are APPENDED to the ledger first (durable outbox), then the
+ *     accounting snapshot is saved (atomic checkpoint). On start (and
+ *     before every tick) the durable ledger is replayed into a stale
+ *     checkpoint: funding_open events re-open deterministically (entryRef
+ *     params + asset-hash reversal), funding_close events are reconciled
+ *     against the recorded P&L (fail-closed mismatch abort), and events
+ *     already in the snapshot's processedEventIds are skipped — no lost
+ *     events, no double-applied accounting. Torn trailing lines (crash
+ *     mid-append) are skipped and their signals re-ingest naturally.
+ *   - ISOLATION (R1 §2): no order-placement, signing, wallet or on-chain
+ *     code; the strategy receives a read-only VOOI adapter (bridge) whose
+ *     only own property is `scanArbitrage`. The VOOI client is constructed
+ *     WITHOUT an order-placement token regardless of `.env` contents (the
+ *     public scan endpoint needs none), and `preparePaperRuntime` re-scrubs
+ *     the process env AFTER `loadConfig` rehydrates `.env` — signer keys,
+ *     order tokens and live-execution flags cannot re-enter the paper
+ *     runtime through configuration loading. The general launch paths
+ *     (daemonctl/launch-all/supervisor/worker) refuse this service; it
+ *     starts ONLY through scripts-explore/launch-paper.sh.
+ *   - Ledger paths are repository-stable: `data/paper/decisions-v1.jsonl`
+ *     (append-only) + `data/paper/state-v1.json` (atomic snapshot). The
+ *     PnlDb (live executed-trade accounting) is NOT used.
+ *   - Health: one ops-health work cycle per tick + ACTUAL per-provider
+ *     data-source results, so `run/paper-ops.cycles` and
+ *     `data/ops-health-events/paper-ops.jsonl` reflect reality.
  *
  * Env knobs (configuration only — NOT authorization):
  *   PAPER_SCAN_INTERVAL_MS  tick interval, default 60000 (min 15000)
@@ -47,14 +63,16 @@
  *   PAPER_LEDGER_PATH       default <repo>/data/paper/decisions-v1.jsonl
  *   PAPER_TICKS             run N ticks then exit (default: run forever;
  *                           PAPER_TICKS=1 is the smoke/single-tick mode)
+ *   PAPER_FILLS_ENABLED     literal '1' enables fills; ABSENT/anything
+ *                           else = observation-only (R1 default)
  */
 
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import {
   existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, copyFileSync, appendFileSync,
 } from 'node:fs';
-import { loadConfig } from '@edge/config';
+import { loadConfig, type AppConfig } from '@edge/config';
 import { SharpeClient } from '@edge/sharpe-client';
 import { VooiClient } from '@edge/vooi-client';
 import {
@@ -66,10 +84,15 @@ import { recordWorkCycle, recordSourceResult } from '../lib/ops-health-cycle.js'
 import {
   type PaperOpsState,
   type PaperDecisionEvent,
+  type ProviderOutcomes,
   createPaperOpsState,
   ingestStrategySignal,
   closeMaturePaperPositions,
   createVooiReadAdapter,
+  observeProviders,
+  recoverFromLedger,
+  parseFillsEnabled,
+  scrubLiveExecutionEnv,
   paperSummary,
 } from '../lib/paper-ops-bridge.js';
 import { validateState } from '../lib/paper-trader-accounting.js';
@@ -84,7 +107,8 @@ const STATE_PATH = process.env.PAPER_STATE_PATH ?? resolve(REPO_ROOT, 'data/pape
 const LEDGER_PATH = process.env.PAPER_LEDGER_PATH ?? resolve(REPO_ROOT, 'data/paper/decisions-v1.jsonl');
 // PAPER_TICKS: N-tick run for smoke tests; absent/empty = run forever (0).
 // Fail-closed parse: a garbage value aborts rather than silently meaning "1".
-const MAX_TICKS = (() => {
+// Exported so tests can prove a module import does not start the service.
+export const MAX_TICKS = (() => {
   const raw = process.env.PAPER_TICKS;
   if (raw === undefined || raw.trim() === '') return 0;
   const n = Number(raw);
@@ -94,6 +118,24 @@ const MAX_TICKS = (() => {
   }
   return n;
 })();
+
+// ─── Runtime preparation (R1 §2: no secret rehydration) ───────────────
+/**
+ * loadConfig rehydrates MISSING variables from `<repoRoot>/.env` — including
+ * the VOOI order-placement token and signer keys the launcher stripped.
+ * Immediately after loading, the live-execution variables are scrubbed from
+ * `process.env`, so the paper runtime carries no order token and no signer
+ * capability regardless of `.env` contents. The Sharpe API key (a read-only
+ * market-data credential consumed by the GET-only, census-audited
+ * SharpeClient transport) remains; the VOOI client is constructed WITHOUT
+ * any token (see main()).
+ */
+export function preparePaperRuntime(repoRoot: string): AppConfig {
+  const cfg = loadConfig(repoRoot);
+  const removed = scrubLiveExecutionEnv(process.env as Record<string, string | undefined>);
+  console.log(`[paper-ops] runtime env scrubbed after config load: ${removed.length} live-execution variable(s) removed${removed.length > 0 ? ` (${removed.join(', ')})` : ''}`);
+  return cfg;
+}
 
 // ─── Fail-closed state I/O (repo-stable paths) ────────────────────────
 function loadPaperOpsState(): PaperOpsState | null {
@@ -140,70 +182,148 @@ function savePaperOpsState(state: PaperOpsState): void {
 function appendDecisionEvents(events: PaperDecisionEvent[]): void {
   if (events.length === 0) return;
   mkdirSync(resolve(LEDGER_PATH, '..'), { recursive: true });
-  // Append-only: never read-modify-write the shared ledger (EM-OPS-002-R3 §3).
+  // Append-only durable outbox: written BEFORE the snapshot checkpoint.
   const lines = events.map((e) => JSON.stringify(e)).join('\n') + '\n';
   appendFileSync(LEDGER_PATH, lines);
 }
 
-// ─── Tick ─────────────────────────────────────────────────────────────
-let tickCount = 0;
+/** Read the durable ledger (valid events only; a torn trailing line from a
+ *  crash mid-append is skipped — its signal re-ingests naturally). */
+function readDecisionLedger(): PaperDecisionEvent[] {
+  if (!existsSync(LEDGER_PATH)) return [];
+  const raw = readFileSync(LEDGER_PATH, 'utf8');
+  const events: PaperDecisionEvent[] = [];
+  for (const line of raw.split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      const ev = JSON.parse(line) as PaperDecisionEvent;
+      if (ev && typeof ev === 'object' && typeof ev.eventId === 'string') events.push(ev);
+    } catch {
+      console.error(`[paper-ops] ledger: skipping torn line (crash mid-append residue): ${line.slice(0, 80)}…`);
+    }
+  }
+  return events;
+}
 
-async function tick(perpFunding: PerpFundingStrategy): Promise<{ ok: boolean; error?: string }> {
-  tickCount++;
-  const now = Date.now();
-  const state = loadPaperOpsState() ?? createPaperOpsState();
+// ─── Tick (injectable I/O — unit-testable; real io built in main) ─────
+/** The strategy handle the tick consumes: the scan plus the ACTUAL per-provider outcomes. */
+export interface PaperStrategyHandle {
+  scan(): Promise<PerpFundingAlert[]>;
+  outcomes: ProviderOutcomes;
+}
 
-  // 1. Scan the eligible strategy (read-only market data, existing providers).
+export interface TickIo {
+  loadState(): PaperOpsState | null;
+  saveState(state: PaperOpsState): void;
+  appendEvents(events: PaperDecisionEvent[]): void;
+  readLedger(): PaperDecisionEvent[];
+  recordWorkCycle(result: { ok: boolean; error?: string; ts?: string }): void;
+  recordSourceResult(sourceId: 'sharpe' | 'vooi', result: { ok: boolean; error?: string; ts?: string }): void;
+  log(line: string): void;
+  /** Observation-mode flag (R1): fills disabled unless explicitly '1'. */
+  fillsEnabled: boolean;
+}
+
+/** Record the ACTUAL per-provider outcomes — never inferred from tick success (R1 §5). */
+function recordProviderOutcomes(io: TickIo, outcomes: ProviderOutcomes, ts: string): void {
+  for (const [sourceId, outcome] of [['sharpe', outcomes.sharpe], ['vooi', outcomes.vooi]] as const) {
+    if (outcome === 'ok') {
+      io.recordSourceResult(sourceId, { ok: true, ts });
+    } else {
+      const error = outcome === 'error' ? `${sourceId} call failed during this tick` : `${sourceId} was not reached this tick`;
+      io.recordSourceResult(sourceId, { ok: false, error, ts });
+    }
+  }
+}
+
+/**
+ * One service tick. Persistence protocol (R1 §3, append-first):
+ *   1. load checkpoint → replay durable ledger into it (idempotent; save if
+ *      anything was replayed — closing the crash gap immediately);
+ *   2. scan (per-provider outcomes observed);
+ *   3. ingest signals (fills disabled unless io.fillsEnabled);
+ *   4. close mature positions;
+ *   5. APPEND decision events to the ledger (durable outbox — FIRST write);
+ *   6. SAVE the snapshot checkpoint (SECOND write).
+ * A crash between 5 and 6 leaves the events durable and the checkpoint
+ * stale; step 1 of the next tick replays them with no loss and no double
+ * accounting. A crash before 5 persists nothing; the signal re-ingests
+ * naturally (its event ID was never checkpointed).
+ */
+export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: number = Date.now()): Promise<{ ok: boolean; error?: string }> {
+  // 1. Recovery: checkpoint + durable-ledger replay (append-first protocol).
+  const state = io.loadState() ?? createPaperOpsState();
+  const rec = recoverFromLedger(state, io.readLedger());
+  if (rec.applied > 0) {
+    io.log(`[paper-ops] recovery: replayed ${rec.applied} durable event(s) into the checkpoint (${rec.replayedOpens} open, ${rec.replayedCloses} close); skipped ${rec.skippedDuplicates} already-checkpointed`);
+    io.saveState(state); // close the persistence gap before any new work
+  }
+
+  const ts = new Date(now).toISOString();
+
+  // 2. Scan the eligible strategy (read-only market data, existing providers).
   let alerts: PerpFundingAlert[];
   try {
-    alerts = await perpFunding.scan();
+    alerts = await handle.scan();
   } catch (e) {
     const error = `perp_funding scan failed: ${e instanceof Error ? e.message : String(e)}`;
-    recordWorkCycle('paper-ops', { ok: false, error, ts: new Date(now).toISOString() });
-    recordSourceResult('paper-ops', 'sharpe', { ok: false, error, ts: new Date(now).toISOString() });
-    // No ledger entry: a failed scan produced no signals. The failure is
-    // visible in ops-health and the log, never silently "no opportunities".
-    console.error(`[paper-ops tick ${tickCount}] ${error}`);
+    // Actual per-provider outcomes — a failed tick does NOT mark providers
+    // healthy, and unreached providers are recorded as such (R1 §5).
+    recordProviderOutcomes(io, handle.outcomes, ts);
+    io.recordWorkCycle({ ok: false, error, ts });
+    io.log(`[paper-ops] ${error}`);
     return { ok: false, error };
   }
 
-  // 2. Ingest every signal — fills, unfilled and rejected all produce
+  // 3. Per-provider health reflects ACTUAL outcomes (R1 §5).
+  recordProviderOutcomes(io, handle.outcomes, ts);
+
+  // 4. Ingest every signal — fills, unfilled and rejected all produce
   //    decision events with provenance and reasons (idempotent per signal).
   const events: PaperDecisionEvent[] = [];
   for (const a of alerts) {
-    // Allowlist gate + ingest: only paper-eligible strategies reach the
-    // accounting; every outcome (fill/unfilled/rejected) becomes an event.
-    const r = ingestStrategySignal(state, 'perp_funding', a, now);
+    const r = ingestStrategySignal(state, 'perp_funding', a, now, { fillsEnabled: io.fillsEnabled });
     events.push(r.event);
     state.accounting = r.state.accounting;
     state.processedEventIds = r.state.processedEventIds;
     state.totals = r.state.totals;
   }
 
-  // 3. Close mature funding positions (fees settled at close — reused model).
+  // 5. Close mature funding positions (fees settled at close — reused model).
   const closes = closeMaturePaperPositions(state, now);
   events.push(...closes.events);
 
-  // 4. Persist: snapshot (atomic) + decision ledger (append-only).
-  state.lastTickTs = now;
-  savePaperOpsState(state);
-  appendDecisionEvents(events);
+  // 6. Persist: durable outbox FIRST, checkpoint SECOND (R1 §3). A failure
+  //    here (disk, crash) leaves the protocol recoverable: appended events
+  //    are durable, unappended ones are re-created on the next tick — so the
+  //    tick records the failure and exits; the NEXT tick's step-1 recovery
+  //    heals any gap. (A fail-closed RECOVERY error above deliberately
+  //    propagates: state integrity takes precedence.)
+  try {
+    io.appendEvents(events);
+    state.lastTickTs = now;
+    io.saveState(state);
+  } catch (e) {
+    const error = `paper persistence failed: ${e instanceof Error ? e.message : String(e)}`;
+    io.recordWorkCycle({ ok: false, error, ts });
+    io.log(`[paper-ops] ${error}`);
+    return { ok: false, error };
+  }
 
-  // 5. Health records.
-  recordWorkCycle('paper-ops', { ok: true, ts: new Date(now).toISOString() });
-  recordSourceResult('paper-ops', 'vooi', { ok: true, ts: new Date(now).toISOString() });
+  // 7. Health records.
+  io.recordWorkCycle({ ok: true, ts });
 
-  // 6. Per-tick summary line (operationally visible, like all-runner's).
+  // 8. Per-tick summary line (operationally visible, like all-runner's).
   const s = paperSummary(state);
   const fills = events.filter((e) => e.decisionKind === 'funding_open').length;
   const unfilled = events.filter((e) => e.fillStatus === 'unfilled' && e.decisionKind === 'signal_only').length;
   const rejected = events.filter((e) => e.fillStatus === 'rejected').length;
-  console.log(
-    `[paper-ops tick ${tickCount}] signals=${alerts.length} fills=${fills} unfilled=${unfilled} rejected=${rejected} ` +
+  io.log(
+    `[paper-ops tick] signals=${alerts.length} fills=${fills} unfilled=${unfilled} rejected=${rejected} ` +
     `dup=${s.totals.duplicates} open=${s.accounting.openFundingPositions} ` +
     `pnl.arb=$${s.accounting.pnl.arb.toFixed(2)} pnl.funding=$${s.accounting.pnl.funding.toFixed(2)} ` +
     `fees=$${s.accounting.fees.toFixed(2)} totalPnl=$${s.accounting.pnl.total.toFixed(2)} ` +
-    `| ledger=${LEDGER_PATH}`,
+    `mode=${io.fillsEnabled ? 'fills-enabled' : 'observation-only'} | ledger events=${events.length}`,
   );
   return { ok: true };
 }
@@ -213,23 +333,44 @@ async function main() {
   console.log('═══════════════════════════════════════════════════');
   console.log('  Paper Operations service (EM-OPS-003) — PAPER ONLY');
   console.log('═══════════════════════════════════════════════════');
-  console.log(`  Strategy set:    perp_funding (paper-eligible; reused implementation)`);
+  console.log(`  Strategy set:    perp_funding (reused implementation; observation-only unless fills enabled)`);
+  console.log(`  Fill mode:       ${parseFillsEnabled(process.env.PAPER_FILLS_ENABLED) ? 'FILLS ENABLED' : 'observation-only (R1 default; no simulated fills)'}`);
   console.log(`  Tick interval:   ${SCAN_INTERVAL_MS}ms${MAX_TICKS > 0 ? ` (max ${MAX_TICKS} ticks)` : ''}`);
   console.log(`  State:           ${STATE_PATH}`);
   console.log(`  Ledger:          ${LEDGER_PATH}`);
-  console.log(`  Isolation:       read-only VOOI adapter; no order/signing path; dedicated paper ledger only`);
+  console.log(`  Isolation:       read-only VOOI adapter, token-free VOOI client, env scrubbed post-config; no order/signing path`);
 
-  const cfg = loadConfig(REPO_ROOT);
-  // Full clients back the read-only adapter; the strategy sees only the
-  // narrowed read surface (see paper-ops-bridge.createVooiReadAdapter).
+  // R1 §2: config load + immediate live-execution env scrub (order tokens
+  // and signer keys rehydrated from .env by loadConfig are removed again).
+  const cfg = preparePaperRuntime(REPO_ROOT);
+  // Sharpe key: READ-ONLY market-data credential (GET-only transport,
+  // census-audited) — not an order token.
   const sharpe = new SharpeClient({ apiKey: cfg.apis.sharpe?.apiKey });
-  const vooiFull = new VooiClient({ apiToken: cfg.apis.vooi?.apiToken });
-  const vooiRead = createVooiReadAdapter(vooiFull);
+  // R1 §2: the paper VOOI client is constructed WITHOUT an order-placement
+  // token, regardless of .env contents — the public scan endpoint needs none,
+  // and cfg.apis.vooi is deliberately never read here.
+  const vooiTokenFree = new VooiClient({});
+  const vooiRead = createVooiReadAdapter(vooiTokenFree);
+  // Observed providers: the strategy sees only read-only slices; the runner
+  // records ACTUAL Sharpe/VOOI outcomes separately (R1 §5).
+  const observed = observeProviders(sharpe, vooiRead);
   const sc = buildStrategyConfigs(cfg);
-  const perpFunding = new PerpFundingStrategy(sharpe, vooiRead, sc.perpFunding);
+  const perpFunding = new PerpFundingStrategy(observed.sharpe, observed.vooi, sc.perpFunding);
+  const handle: PaperStrategyHandle = { scan: () => perpFunding.scan(), outcomes: observed.outcomes };
+
+  const io: TickIo = {
+    loadState: loadPaperOpsState,
+    saveState: savePaperOpsState,
+    appendEvents: appendDecisionEvents,
+    readLedger: readDecisionLedger,
+    recordWorkCycle: (r) => recordWorkCycle('paper-ops', r),
+    recordSourceResult: (sourceId, r) => recordSourceResult('paper-ops', sourceId, r),
+    log: (line) => console.log(line),
+    fillsEnabled: parseFillsEnabled(process.env.PAPER_FILLS_ENABLED),
+  };
 
   for (let i = 0; MAX_TICKS === 0 || i < MAX_TICKS; i++) {
-    await tick(perpFunding);
+    await tickOnce(handle, io);
     if (MAX_TICKS === 0 || i + 1 < MAX_TICKS) {
       await new Promise((r) => setTimeout(r, SCAN_INTERVAL_MS));
     }
@@ -237,7 +378,13 @@ async function main() {
   console.log('[paper-ops] done');
 }
 
-main().catch((err) => {
-  console.error('paper-ops fatal error:', err);
-  process.exit(1);
-});
+// Run only when executed directly (tsx paper-ops.ts); a test import must
+// not start the service.
+const isDirectRun = process.argv[1] !== undefined
+  && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error('paper-ops fatal error:', err);
+    process.exit(1);
+  });
+}
