@@ -91,6 +91,13 @@ export interface ServiceEntry {
   /** Must never appear in a fresh-start profile (e.g. EI-S008 instruction). */
   excludedFromFreshStart?: boolean;
   exclusionReason?: string;
+  /** EM-OPS-003 §3: the entry is authorized for the DEDICATED paper-only
+   *  launch profile (evaluatePaperLaunch / EDGE_PAPER_LAUNCH). Default
+   *  false — only entries explicitly marked paperOps may start through
+   *  the paper launch path, and the general launch boundary keeps
+   *  refusing paper-only services (paper ops are never part of the
+   *  general fresh-start profile). */
+  paperOps?: boolean;
 }
 
 const S = (e: ServiceEntry): ServiceEntry => e;
@@ -132,10 +139,17 @@ export const SERVICE_MANIFEST: ServiceEntry[] = [
   S({ id: 'alerts-test', serviceClass: 'messaging-command', kind: 'cli', requiredEnv: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], requiredAuthScopes: ['messaging:test-send'], excludedFromFreshStart: true, exclusionReason: 'Sends an outbound Telegram message; presence of Telegram credentials alone does NOT authorize an outbound send (EM-OPS-002-R2 §1). Requires explicit messaging:test-send scope; not in the fresh-start autorun profile.', startCommand: 'pnpm --filter @edge/alerts test', notes: 'Sends one test message; use with care outside test mocks. External messaging/write capability is separated from read-only operation: this service is never auto-started and is refused by the launch gate unless the messaging:test-send scope is explicitly granted.' }),
 
   // ── 4. paper-only ─────────────────────────────────────────────────
-  // No paper-trading service ships in packages/. The scripts-explore
-  // paper-trader.mts blob is research scratch; it is classified explicitly
-  // (not left "unknown") so the launch gate refuses it for a concrete
-  // reason, and it is excluded from the general fleet (EM-OPS-002-R2 §1).
+  // Paper operations are NOT part of the general fleet or the fresh-start
+  // profile: they start ONLY through the dedicated paper launch path
+  // (launch-paper.sh, EDGE_PAPER_LAUNCH=1 → the checker's `--profile paper`
+  // verdict), which authorizes ONLY entries marked paperOps:true.
+  S({ id: 'paper-ops', serviceClass: 'paper-only', kind: 'daemon', paperOps: true, requiredEnv: [], dataSources: ['sharpe', 'vooi'], script: 'packages/scanner/src/runners/paper-ops.ts', excludedFromFreshStart: true, exclusionReason: 'paper operations launch exclusively through the dedicated paper-only path (EM-OPS-003 §3); never in the general fleet or fresh-start profile', notes: 'EM-OPS-003: paper-operating service. Runs the FIRST paper-eligible strategy set (perp_funding — the only wired strategy with verified net economics, explicit source freshness, execution-aware venue flag and leg-OI depth) through the REUSED paper-trader accounting (fees/slippage/funding carry/capital gates) via paper-ops-bridge.ts. Every signal — simulated fill, unfilled or rejected — is recorded with provenance (decision ts, strategy source ts, freshness label, economics basis) and a concrete reason when not simulated. Dedicated ledger: data/paper/decisions-v1.jsonl (append-only) + data/paper/state-v1.json (atomic snapshot); PnlDb is NOT the paper ledger. No passive-yield crediting (HLP/kHYPE yield sources are zero-capital/unverified; PR #19 kHYPE suppression intact). Read-only VOOI adapter structurally excludes order placement; no signing/wallet/on-chain path. Health: run/paper-ops.cycles + data/ops-health-events/paper-ops.jsonl.' }),
+  // The scripts-explore paper-trader.mts blob is research scratch; it is
+  // classified explicitly (not left "unknown") so the launch gate refuses
+  // it for a concrete reason, and it is excluded from the general fleet
+  // (EM-OPS-002-R2 §1). It is NOT authorized for paper operations
+  // (paperOps is deliberately unset): its V2 accounting predates the
+  // EM-OPS-003 validation and it reads the legacy scratch paths.
   S({ id: 'paper-trader', serviceClass: 'paper-only', kind: 'daemon', requiredEnv: [], excludedFromFreshStart: true, exclusionReason: 'paper-only research scratch (scripts-explore/paper-trader.mts); accounting not independently supportable (EM-OPS-002-R1 §7). Removed from the general fleet (EM-OPS-002-R2 §1); not wired to operational health surfaces.', script: 'scripts-explore/paper-trader.mts' }),
 
   // ── 5. restricted-execution ───────────────────────────────────────
@@ -291,6 +305,63 @@ export function evaluateLaunch(id: string, auth: LaunchAuthorization, script?: s
         detail += ' — --notify enables outbound messaging on an offline-only service; requires separate explicit authorization not available through the general launch boundary';
       }
       reasons.push(detail);
+    }
+  }
+
+  return { allowed: reasons.length === 0, serviceId: id, serviceClass: entry.serviceClass, reasons };
+}
+
+/**
+ * DEDICATED paper-only launch verdict (EM-OPS-003 §3). Used exclusively by
+ * the paper launch path (launch-paper.sh / `--profile paper`), which is the
+ * ONLY way paper operations may start. Strictly narrower than the general
+ * boundary:
+ *   - ONLY entries explicitly marked `paperOps: true` may pass (default
+ *     false — the legacy paper-trader scratch entry is NOT authorized);
+ *   - the entry must be classified `paper-only` and must not be
+ *     disabled-suppressed;
+ *   - required-env must be satisfied (fail-closed);
+ *   - the SAME script binding (R3-R2 §3) and argument-vector binding
+ *     (R4 §2) apply.
+ * Everything else — external-read-only, messaging, restricted-execution,
+ * live executors — is refused, so no live order-placement, signing, wallet
+ * or on-chain service can be reached through the paper launch path.
+ */
+export function evaluatePaperLaunch(id: string, auth: LaunchAuthorization, script?: string, args?: string[]): LaunchVerdict {
+  const entry = getManifestEntry(id);
+  if (!entry) return { allowed: false, serviceId: id, serviceClass: 'unclassified', reasons: ['unknown service — not present in the safe service manifest'] };
+  const reasons: string[] = [];
+
+  if (!entry.paperOps) {
+    reasons.push('paper launch path authorizes ONLY entries explicitly marked paperOps — this entry is not authorized for paper operations');
+  }
+  if (entry.serviceClass !== 'paper-only') {
+    reasons.push(`service class is ${entry.serviceClass} — the paper launch path authorizes paper-only services exclusively (suppressed, restricted and live-execution classes are all refused)`);
+  }
+  const missingEnv = entry.requiredEnv.filter((k) => !auth.hasEnv(k));
+  if (missingEnv.length > 0) {
+    reasons.push(`missing required env: ${missingEnv.join(', ')}`);
+  }
+
+  // Script binding — identical policy to the general boundary (R3-R2 §3).
+  if (script !== undefined) {
+    const canonical = canonicalScriptFor(entry);
+    if (!canonical) {
+      reasons.push('entry binds no canonical script — not worker-launchable');
+    } else {
+      const requested = resolveScriptArg(script);
+      const canonicalAbs = resolve(repoRoot(), canonical);
+      if (requested !== canonicalAbs) {
+        reasons.push(`script binding mismatch: paper launch of ${id} is authorized only for its canonical script (${canonical}); provided ${script}`);
+      }
+    }
+  }
+
+  // Argument-vector binding — identical policy to the general boundary (R4 §2).
+  if (args !== undefined) {
+    const allowed = entry.allowedArgs ?? [];
+    if (args.length !== allowed.length || args.some((a, i) => a !== allowed[i])) {
+      reasons.push(`argument vector not permitted: paper launch of ${id} is authorized only for args [${allowed.join(', ')}]; provided [${args.join(', ')}]`);
     }
   }
 

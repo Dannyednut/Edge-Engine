@@ -48,9 +48,22 @@ manifest_check() {
   local script="${2:-}"
   shift 2 || true
   # "$@" is now the child argument vector (possibly empty).
+  #
+  # DEDICATED PAPER LAUNCH PROFILE (EM-OPS-003 §3): when EDGE_PAPER_LAUNCH=1
+  # is set (only by the dedicated launch-paper.sh), the checker runs with
+  # `--profile paper` — evaluatePaperLaunch authorizes ONLY entries
+  # explicitly marked paperOps in the manifest and refuses every other
+  # class. The general boundary (no EDGE_PAPER_LAUNCH) keeps refusing
+  # paper-only services, so paper operations cannot enter the general fleet
+  # and live services cannot enter the paper fleet — the two paths are
+  # disjoint by construction.
+  local profile_flags=()
+  if [ "${EDGE_PAPER_LAUNCH:-}" = "1" ]; then
+    profile_flags=(--profile paper)
+  fi
   if [ ! -x "${MANIFEST_CHECK_EVAL[0]}" ]; then
     echo "REFUSED ${name} [gate-error] — policy evaluator not found at ${MANIFEST_CHECK_EVAL[0]}; cannot verify launch authorization (fail-closed)"
     return 1
   fi
-  "${MANIFEST_CHECK_EVAL[@]}" "$name" "$script" -- "$@"
+  "${MANIFEST_CHECK_EVAL[@]}" "$name" "$script" ${profile_flags[@]+"${profile_flags[@]}"} -- "$@"
 }
