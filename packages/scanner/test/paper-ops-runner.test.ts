@@ -301,6 +301,35 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
     expect(ioRecovery.state?.accounting.openFundingPositions.length).toBe(2); // BTC replayed + ETH new
     expect(ioRecovery.state?.accounting.capital.reserved).toBe(10_000);
   });
+
+  it('R4 §2 — the ledger cursor advances with each save and fences replay after dedup-ID eviction', async () => {
+    // Tick 1: a fill → the saved cursor equals the ledger's parsed length.
+    const io1 = memIoWithTestFills();
+    await tickOnce(fillableHandle(), io1, NOW);
+    expect(io1.state?.ledgerCursor).toBe(io1.ledger.length);
+    // Tick 2 (maturity): duplicate ingest + close → cursor covers all rows.
+    const io2 = memIoWithTestFills();
+    io2.state = io1.state;
+    io2.ledger = io1.ledger;
+    await tickOnce(fillableHandle(), io2, NOW + 24 * 3_600_000);
+    expect(io2.state?.ledgerCursor).toBe(io2.ledger.length);
+    expect(io2.state?.accounting.openFundingPositions.length).toBe(0);
+    // Evict EVERY dedup ID (simulating retention-cap eviction); the full
+    // ledger row set remains. A further tick with an EMPTY scan replays
+    // nothing: the cursor fences the historical rows — no phantom reopen,
+    // no double-counted signal, no duplicated P&L.
+    io2.state!.processedEventIds = {};
+    const totalsBefore = { ...io2.state!.totals };
+    const pnlBefore = io2.state!.accounting.fundingPnl;
+    const io3 = memIoWithTestFills();
+    io3.state = io2.state;
+    io3.ledger = io2.ledger;
+    await tickOnce(memHandle(async () => []), io3, NOW + 24 * 3_600_000 + 1000);
+    expect(io3.state?.accounting.openFundingPositions.length).toBe(0);
+    expect(io3.state?.totals).toEqual(totalsBefore);
+    expect(io3.state?.accounting.fundingPnl).toBe(pnlBefore);
+    expect(io3.state?.ledgerCursor).toBe(io3.ledger.length);
+  });
 });
 
 describe('R2 fill posture at the tick level', () => {

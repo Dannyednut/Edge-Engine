@@ -238,18 +238,43 @@ simultaneously mature positions and only the first close line in the
 ledger). A torn trailing ledger line (crash mid-append) is skipped; its
 signal re-ingests naturally and re-appends a complete event.
 
-Recovery-integrity rules (R3):
+Recovery-integrity rules (R3, hardened in R4):
 
-- **Absent-position closes fail closed (R3 §1).** A not-yet-processed close
-  event whose position is not open is rejected unless it is independently
-  verifiable as already-closed: the state carries a durable
-  `closedPositionIds` registry (positionId → close ts), written by the live
-  close loop and by replay and checkpointed atomically with the accounting.
-  Registry hit → idempotent skip (marked processed, no mutation, no totals
-  change — this also covers dedup-map pruning of old close IDs); no registry
-  entry → forged, malformed, or inconsistent data → abort WITHOUT marking
-  the event processed (regression: an absent-position close with a forged
-  P&L can never be marked processed).
+- **Absent-position closes fail closed (R3 §1, R4 §1).** A not-yet-processed
+  close event whose position is not open is rejected unless it is
+  independently verifiable as already-closed: the state carries a durable
+  `closedCloses` registry (positionId → canonical close record), written by
+  the live close loop and by replay and checkpointed atomically with the
+  accounting. The record identifies the SPECIFIC close that was durably
+  applied — its deterministic event ID, its decision ts and its full
+  realized exit (P&L, maturity flag, close reason, hold hours). A registry
+  hit authorizes ONLY the exact canonical event (e.g. its dedup ID later
+  evicted by the retention cap) → idempotent skip (marked processed, no
+  mutation, no totals change); a different event ID, an altered timestamp or
+  an altered P&L/reason for the same positionId FAILS CLOSED, unprocessed
+  and mutation-free; no record at all → forged, malformed, or inconsistent
+  data → abort WITHOUT marking the event processed (regressions cover the
+  forged-P&L absent position and all four foreign-close variants).
+- **Replay is retention-safe via a durable ledger cursor (R4 §2).** The
+  dedup map is capped (`PROCESSED_EVENT_CAP`), while the ledger is
+  append-only — replaying the whole file against a bounded map would
+  re-apply evicted rows. The checkpoint therefore carries `ledgerCursor`
+  (the number of parsed ledger rows it already reflects) and recovery
+  replays ONLY rows beyond it; the cursor advances atomically with each
+  checkpoint save, and a crash before the save leaves it behind the ledger
+  so the appended rows replay exactly once (the append-before-checkpoint
+  window is preserved). The append path terminates a dangling torn line
+  before writing so appended rows always stay individually parseable. A
+  stale `funding_open` row can never reopen a position whose canonical
+  close is recorded, and the open totals increments apply only when the
+  open is actually applied (regressions: evicted IDs + the full historical
+  row set — open/close lifecycle plus a signal-only row — change nothing;
+  the crash window replays exactly the rows beyond the cursor; parity with
+  the uninterrupted run holds). The one-time legacy fallback (pre-R4
+  checkpoint without a cursor) normalizes the cursor to 0 — a full rescan
+  that is exact because every pre-R4 checkpoint's dedup map still retains
+  all of its ledger's IDs (the ledger is far below the cap and map/ledger
+  are checkpointed atomically).
 - **Operational totals are rebuilt by replay (R3 §2).** Each applied event
   increments exactly the totals the uninterrupted run incremented:
   `funding_open` → `signals` + `fills`; `funding_close` → `fundingClosed`;

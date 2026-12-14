@@ -717,26 +717,79 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(state.totals).toEqual(totalsBefore);
   });
 
-  it('R3 §1: an absent-position close WITH registry evidence is verified already-closed (idempotent skip, no mutation, no totals change)', () => {
+  it('R4 §1: the EXACT canonical close (dedup ID evicted) is idempotent — marked processed, no mutation, no totals change', () => {
     const state = freshState();
     const events = fillOnce(state);
     const closeEvent = events[1];
-    // Simulate dedup-map pruning: the position is closed and durably
-    // registered (closedPositionIds), but the close event ID is no longer in
-    // the capped processedEventIds map.
-    expect(state.closedPositionIds[closeEvent.positionId as string]).toBeDefined();
+    // The live close loop durably recorded the CANONICAL close (event ID +
+    // ts + full realized exit); simulate dedup-map eviction of its ID while
+    // the ledger row and the registry record remain.
+    const canonical = state.closedCloses[closeEvent.positionId as string];
+    expect(canonical).toBeDefined();
+    expect(canonical.eventId).toBe(closeEvent.eventId);
+    expect(canonical.pnlUsd).toBeCloseTo(closeEvent.exitRef?.pnlUsd ?? 0, 9);
     delete state.processedEventIds[closeEvent.eventId];
     const totalsBefore = { ...state.totals };
     const report = recoverFromLedger(state, [closeEvent]);
-    // Independently verifiable already-closed path: marked processed, no
-    // accounting mutation, no totals change (the original close counted).
+    // Exact canonical duplicate: marked processed, no accounting mutation,
+    // no totals change (the original close counted).
     expect(report.applied).toBe(1);
     expect(state.accounting.openFundingPositions.length).toBe(0);
     expect(state.accounting.fundingPnl).not.toBe(0);
     expect(state.totals).toEqual(totalsBefore);
   });
 
-  it('R3 REGRESSION: an absent-position close with a FORGED P&L (no registry evidence) FAILS CLOSED — never marked processed', () => {
+  it('R4 §1 REGRESSION: a foreign close for a CLOSED position (different ID / altered ts / altered P&L / altered reason) FAILS CLOSED — never marked processed', () => {
+    // A legitimately closed position; its dedup ID evicted, registry retained.
+    const state = freshState();
+    const events = fillOnce(state);
+    const canonicalEvent = events[1];
+    const positionId = canonicalEvent.positionId as string;
+    delete state.processedEventIds[canonicalEvent.eventId];
+    const before = { totals: { ...state.totals }, pnl: state.accounting.fundingPnl };
+    const base = {
+      strategyId: 'perp_funding',
+      asset: 'BTC',
+      longVenue: '',
+      shortVenue: '',
+      fillStatus: 'simulated_fill' as const,
+      decisionKind: 'funding_close' as const,
+      accountingApplied: true,
+      positionId,
+      sourceTs: null,
+      freshness: 'not-applicable' as const,
+      netAprBasis: 'not-applicable' as const,
+      annualizationBasis: 'not-applicable' as const,
+      economicsLabel: 'not-applicable' as const,
+      source: 'paper-accounting',
+      netApr: null,
+      priceSpreadPct: null,
+      longOiUsd: null,
+      shortOiUsd: null,
+      confidence: null,
+    };
+    const exit = canonicalEvent.exitRef as { pnlUsd: number; isMature: boolean; closeReason: string; holdHours: number };
+    // (a) different event ID, otherwise identical → NOT the canonical close.
+    const foreignId = { ...base, eventId: 'foreign-close-id', ts: canonicalEvent.ts, reason: exit.closeReason, exitRef: { ...exit } };
+    expect(() => recoverFromLedger(state, [foreignId])).toThrow(/does not match the canonical close record/);
+    // (b) same event ID but altered timestamp.
+    const alteredTs = { ...base, eventId: canonicalEvent.eventId, ts: canonicalEvent.ts + 1, reason: exit.closeReason, exitRef: { ...exit } };
+    expect(() => recoverFromLedger(state, [alteredTs])).toThrow(/does not match the canonical close record/);
+    // (c) same event ID and ts but forged P&L.
+    const alteredPnl = { ...base, eventId: canonicalEvent.eventId, ts: canonicalEvent.ts, reason: exit.closeReason, exitRef: { ...exit, pnlUsd: exit.pnlUsd + 500 } };
+    expect(() => recoverFromLedger(state, [alteredPnl])).toThrow(/does not match the canonical close record/);
+    // (d) same event ID, ts and P&L but altered close reason.
+    const alteredReason = { ...base, eventId: canonicalEvent.eventId, ts: canonicalEvent.ts, reason: 'manually_closed', exitRef: { ...exit, closeReason: 'manually_closed' } };
+    expect(() => recoverFromLedger(state, [alteredReason])).toThrow(/does not match the canonical close record/);
+    // EVERY variant: unprocessed, no mutation, no totals change.
+    expect(state.processedEventIds['foreign-close-id']).toBeUndefined();
+    expect(state.processedEventIds[canonicalEvent.eventId]).toBeUndefined();
+    expect(state.totals).toEqual(before.totals);
+    expect(state.accounting.fundingPnl).toBe(before.pnl);
+    expect(state.accounting.openFundingPositions.length).toBe(0);
+  });
+
+  it('R4 REGRESSION: an absent-position close with a FORGED P&L (no canonical record at all) FAILS CLOSED — never marked processed', () => {
     const state = freshState(); // nothing open, empty registry
     const forged = {
       eventId: 'forged-absent-close',
@@ -763,19 +816,97 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
       reason: 'maturity_reached',
       exitRef: { pnlUsd: 999_999, isMature: true, closeReason: 'maturity_reached', holdHours: 24 },
     };
-    expect(() => recoverFromLedger(state, [forged])).toThrow(/not open and has no closed-position record/);
+    expect(() => recoverFromLedger(state, [forged])).toThrow(/not open and has no canonical close record/);
     // The forged event was NEVER marked processed and mutated nothing.
     expect(state.processedEventIds['forged-absent-close']).toBeUndefined();
     expect(state.accounting.openFundingPositions.length).toBe(0);
     expect(state.totals.fundingClosed).toBe(0);
     expect(state.totals.fills).toBe(0);
-    // A duplicate close under a DIFFERENT event ID for a closed position
-    // without registry evidence fails closed the same way.
+    // A duplicate close for a closed position whose registry record was
+    // stripped fails closed the same way.
     const state2 = freshState();
     const events2 = fillOnce(state2);
-    delete state2.closedPositionIds[events2[1].positionId as string]; // strip the evidence
+    delete state2.closedCloses[events2[1].positionId as string]; // strip the record
     delete state2.processedEventIds[events2[1].eventId]; // and the dedup ID
-    expect(() => recoverFromLedger(state2, [events2[1]])).toThrow(/not open and has no closed-position record/);
+    expect(() => recoverFromLedger(state2, [events2[1]])).toThrow(/not open and has no canonical close record/);
+  });
+
+  it('R4 §2 REGRESSION: retention boundary — evicted dedup IDs cannot re-apply still-present ledger rows (open/close lifecycle + signal-only row)', () => {
+    const ref = freshState();
+    // Full lifecycle built through the REAL ingest path: a fill, a
+    // signal-only unfilled observation, then the maturity close.
+    const fillSig = eligibleSignal({ vooiExecution: validEvidence() });
+    const e1 = ingestPerpFundingSignal(ref, fillSig, NOW, fillOpts()).event;
+    const e2 = ingestPerpFundingSignal(ref, eligibleSignal({ asset: 'ETH', netApr: 0.05, priceSpreadPct: 0.02, longOiUsd: 900_000, shortOiUsd: 800_000, sharpeAsOf: NOW - 30_000 }), NOW + 1_000).event;
+    expect(e2.decisionKind).toBe('signal_only');
+    const closes = closeMaturePaperPositions(ref, NOW + DEFAULT_FUNDING_MATURITY_MS).events;
+    const ledger = [e1, e2, ...closes];
+
+    // A checkpoint that already reflects EVERY row (cursor = ledger length)
+    // but whose dedup IDs have since been evicted by the retention cap —
+    // the historical rows are still present in the append-only ledger.
+    const ckpt = freshState();
+    recoverFromLedger(ckpt, ledger);
+    ckpt.ledgerCursor = ledger.length;
+    for (const id of Object.keys(ckpt.processedEventIds)) delete ckpt.processedEventIds[id];
+    const before = { totals: { ...ckpt.totals }, pnl: ckpt.accounting.fundingPnl, fees: ckpt.accounting.feesTotal, open: ckpt.accounting.openFundingPositions.length };
+
+    // Replay the ENTIRE ledger: the cursor fences it — nothing re-applies.
+    const report = recoverFromLedger(ckpt, ledger);
+    expect(report.applied).toBe(0);
+    expect(ckpt.totals).toEqual(before.totals); // no double-counted signal
+    expect(ckpt.accounting.fundingPnl).toBe(before.pnl); // no duplicated P&L
+    expect(ckpt.accounting.feesTotal).toBe(before.fees);
+    expect(ckpt.accounting.openFundingPositions.length).toBe(before.open); // no phantom reopen
+    // ...and the checkpoint still matches the uninterrupted reference run.
+    expect(ckpt.totals).toEqual(ref.totals);
+    expect(ckpt.accounting.fundingPnl).toBeCloseTo(ref.accounting.fundingPnl, 9);
+    void e1;
+  });
+
+  it('R4 §2: the crash window replays exactly the rows beyond the cursor — nothing older, parity with the uninterrupted run', () => {
+    const ref = freshState();
+    const fillSig = eligibleSignal({ vooiExecution: validEvidence() });
+    const e1 = ingestPerpFundingSignal(ref, fillSig, NOW, fillOpts()).event;
+    const e2 = ingestPerpFundingSignal(ref, eligibleSignal({ asset: 'ETH', netApr: 0.05, priceSpreadPct: 0.02, longOiUsd: 900_000, shortOiUsd: 800_000, sharpeAsOf: NOW - 30_000 }), NOW + 1_000).event;
+    const closes = closeMaturePaperPositions(ref, NOW + DEFAULT_FUNDING_MATURITY_MS).events;
+    const ledger = [e1, e2, ...closes];
+
+    // Checkpoint reflects only the first row (the open) — the last two rows
+    // were appended after the save (crash window), cursor = 1.
+    const ckpt = freshState();
+    recoverFromLedger(ckpt, [e1]);
+    ckpt.ledgerCursor = 1;
+    const midTotals = { ...ckpt.totals };
+    const report = recoverFromLedger(ckpt, ledger);
+    expect(report.applied).toBe(2); // exactly rows 1..2
+    expect(ckpt.totals.fills).toBe(midTotals.fills); // the open was NOT re-applied
+    expect(ckpt.totals.signals).toBe(midTotals.signals + 1); // only the signal-only row
+    expect(ckpt.accounting.openFundingPositions.length).toBe(0); // closed exactly once
+    expect(ckpt.totals.fundingClosed).toBe(1);
+    // Full parity with the uninterrupted reference run.
+    expect(ckpt.totals).toEqual(ref.totals);
+    expect(ckpt.accounting.fundingPnl).toBeCloseTo(ref.accounting.fundingPnl, 9);
+    expect(ckpt.accounting.feesTotal).toBeCloseTo(ref.accounting.feesTotal, 9);
+    // A further replay is a no-op (all rows now checkpointed).
+    const report2 = recoverFromLedger(ckpt, ledger);
+    expect(report2.applied).toBe(0);
+    expect(ckpt.totals).toEqual(ref.totals);
+  });
+
+  it('R4 §2: a stale funding_open row can never reopen a position whose canonical close is durably recorded', () => {
+    const state = freshState();
+    const events = fillOnce(state); // open + close applied; canonical recorded
+    const openEvent = events[0];
+    expect(state.closedCloses[openEvent.positionId as string]).toBeDefined();
+    delete state.processedEventIds[openEvent.eventId]; // evict the open's dedup ID
+    const totalsBefore = { ...state.totals };
+    const report = recoverFromLedger(state, [openEvent]);
+    // Marked processed (lifecycle complete) but NO reopen and NO recount.
+    expect(report.applied).toBe(1);
+    expect(state.accounting.openFundingPositions.length).toBe(0);
+    expect(state.totals).toEqual(totalsBefore);
+    expect(state.accounting.fundingPnl).not.toBe(0);
   });
 
   it('R3 §2: full-ledger recovery rebuilds ALL operational totals to parity with the uninterrupted run; a second replay is a no-op', () => {

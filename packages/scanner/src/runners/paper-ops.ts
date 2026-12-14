@@ -38,19 +38,26 @@
  *     events are APPENDED to the ledger first (durable outbox), then the
  *     accounting snapshot is saved (atomic checkpoint). On start (and
  *     before every tick) the durable ledger is replayed into a stale
- *     checkpoint: funding_open events re-open deterministically (entryRef
- *     params + asset-hash reversal), funding_close events close EXACTLY
- *     their referenced position (R2 §1 — replay never closes unrelated
- *     mature positions, so a close event lost from a torn append stays
- *     regenerable) and are reconciled against the recorded P&L and
- *     metadata (fail-closed mismatch abort); an absent-position close
- *     fails closed unless the durable closedPositionIds registry verifies
- *     it as already-closed (R3 §1); applied events rebuild the
- *     operational totals exactly once so recovered totals match the
- *     uninterrupted run (R3 §2). Events already in the snapshot's
- *     processedEventIds are skipped — no lost events, no double-applied
- *     accounting. Torn trailing lines (crash mid-append)
- *     are skipped and their signals re-ingest naturally.
+ *     checkpoint: replay considers ONLY rows beyond the checkpoint's
+ *     durable `ledgerCursor` (R4 §2), so evicted dedup IDs can never
+ *     resurrect an old row; the cursor advances atomically with each save
+ *     and a crash before the save leaves it behind the ledger so the
+ *     appended rows replay exactly once. funding_open events re-open
+ *     deterministically (entryRef params + asset-hash reversal) but never
+ *     reopen a position whose canonical close is durably recorded; funding_close
+ *     events close EXACTLY their referenced position (R2 §1 — replay never
+ *     closes unrelated mature positions, so a close event lost from a torn
+ *     append stays regenerable) and are reconciled against the recorded
+ *     P&L and metadata (fail-closed mismatch abort); an absent-position
+ *     close fails closed unless the durable closedCloses record matches it
+ *     EXACTLY (canonical eventId + ts + full realized exit, R4 §1);
+ *     applied events rebuild the operational totals exactly once so
+ *     recovered totals match the uninterrupted run (R3 §2). Events already
+ *     in the snapshot's processedEventIds are skipped — no lost events, no
+ *     double-applied accounting. Torn trailing lines (crash mid-append)
+ *     are skipped, their signals re-ingest naturally, and the append path
+ *     terminates any dangling torn line so later appends stay parseable
+ *     (R4 §2).
  *   - ISOLATION (R1 §2): no order-placement, signing, wallet or on-chain
  *     code; the strategy receives a read-only VOOI adapter (bridge) whose
  *     only own property is `scanArbitrage`. The VOOI client is constructed
@@ -85,6 +92,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import {
   existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, copyFileSync, appendFileSync,
+  openSync, fstatSync, readSync, closeSync,
 } from 'node:fs';
 import { loadConfig, type AppConfig } from '@edge/config';
 import { SharpeClient } from '@edge/sharpe-client';
@@ -183,12 +191,22 @@ function loadPaperOpsState(): PaperOpsState | null {
     if (!state.totals || typeof state.totals !== 'object') {
       throw new Error('missing or invalid paper totals');
     }
-    // R3 §1: the closed-position registry was introduced after the first
+    // R4 §1: the canonical-close registry was introduced after the first
     // persisted baseline — normalize older checkpoints instead of rejecting
     // them (empty registry = no closed positions recorded yet, which matches
-    // every pre-R3 state: the service has never filled).
-    if (!state.closedPositionIds || typeof state.closedPositionIds !== 'object' || Array.isArray(state.closedPositionIds)) {
-      state.closedPositionIds = {};
+    // every pre-R4 state: the service has never filled).
+    if (!state.closedCloses || typeof state.closedCloses !== 'object' || Array.isArray(state.closedCloses)) {
+      state.closedCloses = {};
+    }
+    // R4 §2: the ledger cursor is likewise newer than the baseline. A
+    // missing cursor normalizes to 0 — a FULL rescan. That one-time legacy
+    // rescan is exact: every pre-R4 checkpoint's dedup map still retains all
+    // of its ledger's event IDs (the ledger is far below PROCESSED_EVENT_CAP
+    // and map/ledger are checkpointed atomically), so every historical row
+    // skips as an already-checkpointed duplicate. From the first save onward
+    // the cursor is durable and replay stays slice-bounded forever.
+    if (typeof state.ledgerCursor !== 'number' || !Number.isFinite(state.ledgerCursor) || state.ledgerCursor < 0) {
+      state.ledgerCursor = 0;
     }
   } catch (e) {
     const diag = `${STATE_PATH}.invalid-${Date.now()}`;
@@ -213,7 +231,29 @@ function appendDecisionEvents(events: PaperDecisionEvent[]): void {
   if (events.length === 0) return;
   mkdirSync(resolve(LEDGER_PATH, '..'), { recursive: true });
   // Append-only durable outbox: written BEFORE the snapshot checkpoint.
-  const lines = events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+  // R4 §2 newline repair: a crash mid-append can leave the file WITHOUT a
+  // trailing newline; appending after that residue would glue the new event's
+  // JSON onto the torn line and make BOTH unparseable forever. Terminating
+  // the dangling line keeps every appended event its own parseable row —
+  // which is what the ledgerCursor arithmetic (parsed rows per append)
+  // relies on.
+  let newlineRepair = '';
+  try {
+    const fd = openSync(LEDGER_PATH, 'r');
+    try {
+      const size = fstatSync(fd).size;
+      if (size > 0) {
+        const last = Buffer.alloc(1);
+        readSync(fd, last, 0, 1, size - 1);
+        if (last[0] !== 0x0a) newlineRepair = '\n';
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // File does not exist yet — nothing to repair.
+  }
+  const lines = newlineRepair + events.map((e) => JSON.stringify(e)).join('\n') + '\n';
   appendFileSync(LEDGER_PATH, lines);
 }
 
@@ -294,10 +334,16 @@ function recordProviderOutcomes(io: TickIo, outcomes: ProviderOutcomes, ts: stri
  */
 export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: number = Date.now()): Promise<{ ok: boolean; error?: string }> {
   // 1. Recovery: checkpoint + durable-ledger replay (append-first protocol).
+  // R4 §2: recoverFromLedger replays only rows beyond state.ledgerCursor;
+  // every parsed row the checkpoint did not yet reflect is replayed here.
   const state = io.loadState() ?? createPaperOpsState();
-  const rec = recoverFromLedger(state, io.readLedger());
+  const ledger = io.readLedger();
+  const rec = recoverFromLedger(state, ledger);
   if (rec.applied > 0) {
     io.log(`[paper-ops] recovery: replayed ${rec.applied} durable event(s) into the checkpoint (${rec.replayedOpens} open, ${rec.replayedCloses} close); skipped ${rec.skippedDuplicates} already-checkpointed`);
+    // The replayed rows are now reflected in this checkpoint — record the
+    // boundary BEFORE saving so the cursor advances atomically with them.
+    state.ledgerCursor = ledger.length;
     io.saveState(state); // close the persistence gap before any new work
   }
 
@@ -340,6 +386,8 @@ export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: num
     events.push(r.event);
     state.accounting = r.state.accounting;
     state.processedEventIds = r.state.processedEventIds;
+    state.closedCloses = r.state.closedCloses;
+    state.ledgerCursor = r.state.ledgerCursor;
     state.totals = r.state.totals;
   }
 
@@ -355,6 +403,12 @@ export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: num
   //    propagates: state integrity takes precedence.)
   try {
     io.appendEvents(events);
+    // R4 §2: this checkpoint now reflects every parsed ledger row up to and
+    // including the rows appended just now (each append is one clean line —
+    // the append path terminates any dangling torn line first). A crash
+    // BEFORE this save leaves the cursor behind the ledger; the next tick's
+    // step-1 recovery replays exactly these rows.
+    state.ledgerCursor = ledger.length + events.length;
     state.lastTickTs = now;
     io.saveState(state);
   } catch (e) {

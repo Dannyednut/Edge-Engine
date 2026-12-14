@@ -510,23 +510,46 @@ export interface PaperOpsTotals {
   fundingClosed: number;
 }
 
+/** R4 §1: the durable, independently verifiable record of one canonical close. */
+export interface ClosedCloseRecord {
+  /** The canonical close event's deterministic ID — a replayed event with a
+   *  different ID is NOT this close, whatever its positionId. */
+  eventId: string;
+  /** Close decision ts — a replayed event must carry the same ts. */
+  ts: number;
+  /** The realized exit recorded at close time (reconciles a replayed event). */
+  pnlUsd: number;
+  isMature: boolean;
+  closeReason: string;
+  holdHours: number;
+}
+
 export interface PaperOpsState {
   /** Reused paper-trader accounting (fees/slippage/funding/P&L/capital). */
   accounting: AccountingState;
   /** eventId → decision ts; restart-surviving dedup (no double accounting). */
   processedEventIds: Record<string, number>;
   /**
-   * positionId → close ts (R3 §1): the durable, independently verifiable
-   * registry of already-closed positions. Written by the live close loop and
-   * by replay, checkpointed atomically with the accounting — so a close event
-   * whose position is absent AND whose ID is not in processedEventIds can be
-   * verified as legitimately already-closed (idempotent skip) instead of
-   * being indistinguishable from forged/inconsistent data (fail-closed
-   * throw). Grows only per closed position (far slower than
+   * positionId → canonical close record (R4 §1): identifies and reconciles
+   * the SPECIFIC close that was durably applied to the position — written by
+   * the live close loop and by replay, checkpointed atomically with the
+   * accounting. A replayed close event for an absent position is accepted as
+   * the already-applied close ONLY on an exact match of eventId, ts and the
+   * full exit realization; anything else is forged/inconsistent and fails
+   * closed. Grows only per closed position (far slower than
    * processedEventIds, which is capped), so its recall horizon always
    * exceeds the dedup-map pruning horizon.
    */
-  closedPositionIds: Record<string, number>;
+  closedCloses: Record<string, ClosedCloseRecord>;
+  /**
+   * R4 §2: the number of parsed ledger rows this checkpoint already reflects
+   * (accounting, totals, processedEventIds and closedCloses). Recovery
+   * replays ONLY rows beyond the cursor, so pruning old dedup IDs can never
+   * resurrect an old ledger row. Advanced atomically with the checkpoint
+   * save; a crash before the save leaves the cursor behind the ledger and
+   * the appended rows replay exactly once.
+   */
+  ledgerCursor: number;
   totals: PaperOpsTotals;
   lastTickTs?: number;
 }
@@ -544,7 +567,7 @@ export function createPaperOpsState(startingCapital = 100_000): PaperOpsState {
     { hlp: { source: 'hlp', ...zeroYield }, khype: { source: 'khype', ...zeroYield } },
   );
   validateState(accounting);
-  return { accounting, processedEventIds: {}, closedPositionIds: {}, totals: emptyTotals() };
+  return { accounting, processedEventIds: {}, closedCloses: {}, ledgerCursor: 0, totals: emptyTotals() };
 }
 
 function emptyTotals(): PaperOpsTotals {
@@ -856,13 +879,15 @@ export function closeMaturePaperPositions(state: PaperOpsState, now: number): { 
     const pos = before.get(c.positionId);
     const holdHours = pos ? (now - pos.openedAt) / 3_600_000 : 0;
     state.totals.fundingClosed++;
-    // R3 §1: durable already-closed evidence + event-ID dedup, written
-    // in-memory here and checkpointed atomically with the accounting at the
-    // end of the tick — so the pre-tick ledger replay skips this close as a
-    // checkpointed duplicate instead of hitting the absent-position
-    // fail-closed path.
-    state.closedPositionIds[c.positionId] = now;
+    // R4 §1: the durable CANONICAL close record (event ID + ts + the full
+    // realized exit) + event-ID dedup, written in-memory here and
+    // checkpointed atomically with the accounting at the end of the tick —
+    // so the pre-tick ledger replay skips this close as a checkpointed
+    // duplicate, and any replayed close for this position that does not
+    // match this record exactly fails closed instead of being authorized by
+    // a bare position key.
     const eventId = createHash('sha256').update(`close|${c.positionId}|${now}`).digest('hex').slice(0, 24);
+    state.closedCloses[c.positionId] = { eventId, ts: now, pnlUsd: c.pnl, isMature: c.isMature, closeReason: c.closeReason, holdHours };
     state.processedEventIds[eventId] = now;
     return {
       eventId,
@@ -1069,22 +1094,20 @@ export interface RecoveryReport {
 
 /**
  * Apply one recorded decision event to the state, idempotently. Events
- * already in processedEventIds are skipped by the caller; a funding_open
- * whose deterministic position already exists is marked processed without
- * re-opening (no double accounting); a funding_close that references no open
- * position FAILS CLOSED (R3 §1 — unreconcilable, never marked processed).
- * Reconciles replayed close P&L against the recorded value — a mismatch
- * ABORTS (fail-closed), never silently accepts. Applied events rebuild their
- * operational totals exactly once (R3 §2).
+ * already in processedEventIds are skipped by the caller; a funding_open is
+ * marked processed without re-opening when its position exists, and NEVER
+ * reopens a position whose canonical close is durably recorded (R4 §2 — no
+ * resurrected history, no double-counted totals); a funding_close that
+ * references no open position is accepted ONLY as the exact canonical close
+ * from the closedCloses record (R4 §1 — same eventId, ts and realized exit)
+ * and otherwise FAILS CLOSED, never marked processed. Reconciles replayed
+ * close P&L against the recorded value — a mismatch ABORTS (fail-closed),
+ * never silently accepts. Applied events rebuild their operational totals
+ * exactly once (R3 §2).
  */
 export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEvent): { applied: boolean } {
   if (state.processedEventIds[ev.eventId] !== undefined) return { applied: false };
   if (ev.decisionKind === 'funding_open') {
-    // R3 §2: totals parity — in the uninterrupted run this event was one
-    // ingested signal that filled (signals++ + fills++). Rebuild exactly
-    // once per applied event (duplicate IDs never reach this point).
-    state.totals.signals++;
-    state.totals.fills++;
     const ref = ev.entryRef;
     if (!ref || typeof ref.notionalUsd !== 'number' || typeof ref.fundingSpread1hPct !== 'number' ||
         typeof ref.feesUsd !== 'number' || typeof ref.adverseDriftFactor !== 'number' || typeof ref.maturityMs !== 'number') {
@@ -1092,6 +1115,22 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
     }
     const exists = state.accounting.openFundingPositions.some((p) => p.id === ev.positionId);
     if (!exists) {
+      // R4 §2 (defense in depth): if this position's canonical close is
+      // durably recorded, its lifecycle is COMPLETE — a stale open row (e.g.
+      // an event ID evicted from the capped dedup map) must never resurrect
+      // it: mark processed with NO accounting mutation and NO totals change
+      // (the original run already counted this open before it closed).
+      if (state.closedCloses[String(ev.positionId)]) {
+        state.processedEventIds[ev.eventId] = ev.ts;
+        return { applied: true };
+      }
+      // R4 §2: increments moved INTO the applied branch — the exists-path
+      // means this state already reflects the open (its counts were
+      // checkpointed with it), so re-incrementing there would double-count.
+      // In the uninterrupted run this event was one ingested signal that
+      // filled (signals++ + fills++); rebuild exactly once per applied open.
+      state.totals.signals++;
+      state.totals.fills++;
       const r = tryOpenFundingPosition(
         state.accounting,
         {
@@ -1123,29 +1162,45 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
     }
     const open = state.accounting.openFundingPositions.find((p) => p.id === positionId);
     if (!open) {
-      if (state.closedPositionIds[positionId] !== undefined) {
-        // R3 §1: the explicit, independently verifiable already-closed path —
-        // the closedPositionIds registry is written by the live close loop
-        // and by replay and checkpointed atomically with the accounting, so
-        // "position absent + registry hit" is positive evidence this close
-        // was legitimately applied before (e.g. its event ID was later
-        // pruned from the capped dedup map). Idempotent skip: mark processed,
-        // no accounting mutation, no totals change (the original close
-        // already counted).
-        state.processedEventIds[ev.eventId] = ev.ts;
-        return { applied: true };
+      const canonical = state.closedCloses[positionId];
+      if (canonical) {
+        // R4 §1: a registry hit authorizes ONLY the exact canonical close —
+        // never an arbitrary event that happens to carry the same positionId.
+        // The record (written by the live close loop or by a reconciled
+        // replay, checkpointed atomically with the accounting) independently
+        // identifies the close: its deterministic event ID, its decision ts
+        // and its full realized exit. Only the EXACT canonical event (e.g.
+        // its dedup ID later evicted by the cap) is an idempotent duplicate:
+        // marked processed, no accounting mutation, no totals change. Any
+        // other event ID, timestamp or realization for a closed position is
+        // forged/inconsistent → fail closed, unprocessed, no mutation.
+        const exit = ev.exitRef;
+        const exact =
+          ev.eventId === canonical.eventId &&
+          ev.ts === canonical.ts &&
+          typeof exit?.pnlUsd === 'number' && Number.isFinite(exit.pnlUsd) &&
+          Math.abs(exit.pnlUsd - canonical.pnlUsd) <= 1e-9 &&
+          exit.isMature === canonical.isMature &&
+          exit.closeReason === canonical.closeReason &&
+          typeof exit.holdHours === 'number' && Number.isFinite(exit.holdHours) &&
+          Math.abs(exit.holdHours - canonical.holdHours) <= 1e-9;
+        if (exact) {
+          state.processedEventIds[ev.eventId] = ev.ts;
+          return { applied: true };
+        }
+        throw new Error(`recovery: close event ${ev.eventId} for closed position ${positionId} does not match the canonical close record (id ${canonical.eventId}, ts ${canonical.ts}, pnl ${canonical.pnlUsd}, reason ${canonical.closeReason}) — refusing to authorize a foreign close (fail-closed)`);
       }
-      // R3 §1: fail closed — a not-yet-processed close event that references
-      // no open position AND has no closed-position evidence cannot be
+      // R4 §1: fail closed — a not-yet-processed close event that references
+      // no open position AND has no canonical close record cannot be
       // reconciled (there is nothing to recompute the recorded
       // P&L/maturity/reason against). The only legitimate absent-position
       // cases are the processedEventIds duplicate-skip (checkpointed
-      // atomically with the accounting) and the registry-verified
-      // already-closed path above; reaching here means a malformed/forged
-      // event, a duplicate close under a different event ID, or an
-      // inconsistent checkpoint/ledger pairing — never silently accept it:
-      // abort WITHOUT marking the event processed.
-      throw new Error(`recovery: close event ${ev.eventId} references position ${positionId} which is not open and has no closed-position record — unreconcilable, refusing to mark processed (fail-closed)`);
+      // atomically with the accounting) and the exact canonical-close match
+      // above; reaching here means a malformed/forged event, a duplicate
+      // close under a different event ID, or an inconsistent
+      // checkpoint/ledger pairing — never silently accept it: abort WITHOUT
+      // marking the event processed.
+      throw new Error(`recovery: close event ${ev.eventId} references position ${positionId} which is not open and has no canonical close record — unreconcilable, refusing to mark processed (fail-closed)`);
     }
     // R2 §1: close EXACTLY the event's referenced position — never other
     // mature positions as a side effect. closeMatureFundingPositions (the
@@ -1168,10 +1223,18 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
     }
     validateState(r.state);
     state.accounting = r.state;
-    // R3 §1/§2: durable already-closed evidence + totals parity — the
-    // uninterrupted close loop incremented fundingClosed and recorded the
-    // registry entry for this position; replay applies both exactly once.
-    state.closedPositionIds[positionId] = ev.ts;
+    // R4 §1/§2: durably record THIS close as the position's canonical one
+    // (event ID + ts + the realized exit actually computed here) and rebuild
+    // the fundingClosed total — both exactly once, atomically with the
+    // accounting this close just mutated.
+    state.closedCloses[positionId] = {
+      eventId: ev.eventId,
+      ts: ev.ts,
+      pnlUsd: r.pnl,
+      isMature: r.isMature,
+      closeReason: r.closeReason,
+      holdHours: typeof ev.exitRef?.holdHours === 'number' ? ev.exitRef.holdHours : (ev.ts - open.openedAt) / 3_600_000,
+    };
     state.totals.fundingClosed++;
     state.processedEventIds[ev.eventId] = ev.ts;
     return { applied: true };
@@ -1195,26 +1258,34 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
 }
 
 /**
- * Replay ledger events into a (stale) checkpoint state. Events already in
- * processedEventIds are skipped — silently when the ID was checkpointed
- * before this pass (the checkpoint's totals already include it), and with a
- * totals rebuild when the ID was created by an earlier line of the SAME
- * ledger (an in-batch duplicate: in the uninterrupted run that line was one
- * duplicate ingest, so signals/duplicates are rebuilt for it). Torn lines
- * (partial writes from a crash mid-append) are skipped and will be re-created
- * naturally when the underlying signal is re-ingested (its event ID was never
- * checkpointed). Order matters: events are applied in ledger order. Every
- * applied event rebuilds its operational totals exactly once (R3 §2), so a
- * fully recovered state's totals match the uninterrupted run and a second
- * replay is a no-op.
+ * Replay ledger events into a (stale) checkpoint state. R4 §2: ONLY rows
+ * beyond the state's `ledgerCursor` are considered — the cursor is the
+ * durable boundary of what the checkpoint already reflects, so rows whose
+ * dedup IDs were since evicted by PROCESSED_EVENT_CAP can never be
+ * re-applied (no double-counted signals, no resurrected positions). Within
+ * the replayed window, events already in processedEventIds are skipped —
+ * silently when the ID was checkpointed before this pass (the checkpoint's
+ * totals already include it), and with a totals rebuild when the ID was
+ * created by an earlier line of the SAME window (an in-batch duplicate: in
+ * the uninterrupted run that line was one duplicate ingest, so
+ * signals/duplicates are rebuilt for it). Torn lines (partial writes from a
+ * crash mid-append) are skipped and will be re-created naturally when the
+ * underlying signal is re-ingested (its event ID was never checkpointed).
+ * Order matters: events are applied in ledger order. Every applied event
+ * rebuilds its operational totals exactly once (R3 §2), so a fully
+ * recovered state's totals match the uninterrupted run and a second replay
+ * is a no-op.
  */
 export function recoverFromLedger(state: PaperOpsState, events: PaperDecisionEvent[]): RecoveryReport {
   const report: RecoveryReport = { applied: 0, skippedDuplicates: 0, replayedOpens: 0, replayedCloses: 0, tornLines: 0 };
+  // R4 §2: the durable retention boundary — replay starts at the cursor
+  // (clamped into range for robustness against a stale/legacy value).
+  const start = Math.min(Math.max(state.ledgerCursor ?? 0, 0), events.length);
   // R3 §2: IDs present BEFORE this pass are already reflected in the
   // checkpoint's totals; IDs first seen during this pass that skip later
   // lines are in-batch duplicates the original run counted.
   const preExisting = new Set(Object.keys(state.processedEventIds));
-  for (const ev of events) {
+  for (const ev of events.slice(start)) {
     if (!ev || typeof ev !== 'object' || typeof ev.eventId !== 'string' || typeof ev.ts !== 'number') {
       report.tornLines++;
       continue;
