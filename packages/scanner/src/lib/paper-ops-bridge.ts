@@ -515,6 +515,18 @@ export interface PaperOpsState {
   accounting: AccountingState;
   /** eventId → decision ts; restart-surviving dedup (no double accounting). */
   processedEventIds: Record<string, number>;
+  /**
+   * positionId → close ts (R3 §1): the durable, independently verifiable
+   * registry of already-closed positions. Written by the live close loop and
+   * by replay, checkpointed atomically with the accounting — so a close event
+   * whose position is absent AND whose ID is not in processedEventIds can be
+   * verified as legitimately already-closed (idempotent skip) instead of
+   * being indistinguishable from forged/inconsistent data (fail-closed
+   * throw). Grows only per closed position (far slower than
+   * processedEventIds, which is capped), so its recall horizon always
+   * exceeds the dedup-map pruning horizon.
+   */
+  closedPositionIds: Record<string, number>;
   totals: PaperOpsTotals;
   lastTickTs?: number;
 }
@@ -532,7 +544,7 @@ export function createPaperOpsState(startingCapital = 100_000): PaperOpsState {
     { hlp: { source: 'hlp', ...zeroYield }, khype: { source: 'khype', ...zeroYield } },
   );
   validateState(accounting);
-  return { accounting, processedEventIds: {}, totals: emptyTotals() };
+  return { accounting, processedEventIds: {}, closedPositionIds: {}, totals: emptyTotals() };
 }
 
 function emptyTotals(): PaperOpsTotals {
@@ -844,8 +856,16 @@ export function closeMaturePaperPositions(state: PaperOpsState, now: number): { 
     const pos = before.get(c.positionId);
     const holdHours = pos ? (now - pos.openedAt) / 3_600_000 : 0;
     state.totals.fundingClosed++;
+    // R3 §1: durable already-closed evidence + event-ID dedup, written
+    // in-memory here and checkpointed atomically with the accounting at the
+    // end of the tick — so the pre-tick ledger replay skips this close as a
+    // checkpointed duplicate instead of hitting the absent-position
+    // fail-closed path.
+    state.closedPositionIds[c.positionId] = now;
+    const eventId = createHash('sha256').update(`close|${c.positionId}|${now}`).digest('hex').slice(0, 24);
+    state.processedEventIds[eventId] = now;
     return {
-      eventId: createHash('sha256').update(`close|${c.positionId}|${now}`).digest('hex').slice(0, 24),
+      eventId,
       ts: now,
       strategyId: 'perp_funding',
       asset: assetOfPositionId(c.positionId),
@@ -1051,13 +1071,20 @@ export interface RecoveryReport {
  * Apply one recorded decision event to the state, idempotently. Events
  * already in processedEventIds are skipped by the caller; a funding_open
  * whose deterministic position already exists is marked processed without
- * re-opening (no double accounting); a funding_close for an already-closed
- * position is likewise idempotent. Reconciles replayed close P&L against the
- * recorded value — a mismatch ABORTS (fail-closed), never silently accepts.
+ * re-opening (no double accounting); a funding_close that references no open
+ * position FAILS CLOSED (R3 §1 — unreconcilable, never marked processed).
+ * Reconciles replayed close P&L against the recorded value — a mismatch
+ * ABORTS (fail-closed), never silently accepts. Applied events rebuild their
+ * operational totals exactly once (R3 §2).
  */
 export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEvent): { applied: boolean } {
   if (state.processedEventIds[ev.eventId] !== undefined) return { applied: false };
   if (ev.decisionKind === 'funding_open') {
+    // R3 §2: totals parity — in the uninterrupted run this event was one
+    // ingested signal that filled (signals++ + fills++). Rebuild exactly
+    // once per applied event (duplicate IDs never reach this point).
+    state.totals.signals++;
+    state.totals.fills++;
     const ref = ev.entryRef;
     if (!ref || typeof ref.notionalUsd !== 'number' || typeof ref.fundingSpread1hPct !== 'number' ||
         typeof ref.feesUsd !== 'number' || typeof ref.adverseDriftFactor !== 'number' || typeof ref.maturityMs !== 'number') {
@@ -1095,46 +1122,98 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
       throw new Error(`recovery: funding_close event ${ev.eventId} has no positionId (fail-closed)`);
     }
     const open = state.accounting.openFundingPositions.find((p) => p.id === positionId);
-    if (open) {
-      // R2 §1: close EXACTLY the event's referenced position — never other
-      // mature positions as a side effect. closeMatureFundingPositions (the
-      // LIVE loop) closes every mature position; replaying a single event
-      // through it could silently close positions whose close events were
-      // lost from a torn append, so those events could never be regenerated.
-      // The single-position close keeps every such position OPEN — the live
-      // close loop then emits a durable close event for it.
-      const r = closeFundingPosition(state.accounting, positionId, ev.ts);
-      // Reconcile THIS event's own P&L and metadata — fail-closed.
-      const recorded = ev.exitRef?.pnlUsd;
-      if (typeof recorded !== 'number' || !Number.isFinite(recorded) || Math.abs(r.pnl - recorded) > 1e-9) {
-        throw new Error(`recovery: replayed close P&L mismatch for ${positionId}: recomputed ${r.pnl} vs recorded ${recorded} (fail-closed)`);
+    if (!open) {
+      if (state.closedPositionIds[positionId] !== undefined) {
+        // R3 §1: the explicit, independently verifiable already-closed path —
+        // the closedPositionIds registry is written by the live close loop
+        // and by replay and checkpointed atomically with the accounting, so
+        // "position absent + registry hit" is positive evidence this close
+        // was legitimately applied before (e.g. its event ID was later
+        // pruned from the capped dedup map). Idempotent skip: mark processed,
+        // no accounting mutation, no totals change (the original close
+        // already counted).
+        state.processedEventIds[ev.eventId] = ev.ts;
+        return { applied: true };
       }
-      if (ev.exitRef?.isMature !== undefined && ev.exitRef.isMature !== r.isMature) {
-        throw new Error(`recovery: replayed close maturity mismatch for ${positionId}: recomputed ${r.isMature} vs recorded ${ev.exitRef.isMature} (fail-closed)`);
-      }
-      if (ev.exitRef?.closeReason !== undefined && ev.exitRef.closeReason !== r.closeReason) {
-        throw new Error(`recovery: replayed close-reason mismatch for ${positionId}: recomputed ${r.closeReason} vs recorded ${ev.exitRef.closeReason} (fail-closed)`);
-      }
-      validateState(r.state);
-      state.accounting = r.state;
+      // R3 §1: fail closed — a not-yet-processed close event that references
+      // no open position AND has no closed-position evidence cannot be
+      // reconciled (there is nothing to recompute the recorded
+      // P&L/maturity/reason against). The only legitimate absent-position
+      // cases are the processedEventIds duplicate-skip (checkpointed
+      // atomically with the accounting) and the registry-verified
+      // already-closed path above; reaching here means a malformed/forged
+      // event, a duplicate close under a different event ID, or an
+      // inconsistent checkpoint/ledger pairing — never silently accept it:
+      // abort WITHOUT marking the event processed.
+      throw new Error(`recovery: close event ${ev.eventId} references position ${positionId} which is not open and has no closed-position record — unreconcilable, refusing to mark processed (fail-closed)`);
     }
+    // R2 §1: close EXACTLY the event's referenced position — never other
+    // mature positions as a side effect. closeMatureFundingPositions (the
+    // LIVE loop) closes every mature position; replaying a single event
+    // through it could silently close positions whose close events were
+    // lost from a torn append, so those events could never be regenerated.
+    // The single-position close keeps every such position OPEN — the live
+    // close loop then emits a durable close event for it.
+    const r = closeFundingPosition(state.accounting, positionId, ev.ts);
+    // Reconcile THIS event's own P&L and metadata — fail-closed.
+    const recorded = ev.exitRef?.pnlUsd;
+    if (typeof recorded !== 'number' || !Number.isFinite(recorded) || Math.abs(r.pnl - recorded) > 1e-9) {
+      throw new Error(`recovery: replayed close P&L mismatch for ${positionId}: recomputed ${r.pnl} vs recorded ${recorded} (fail-closed)`);
+    }
+    if (ev.exitRef?.isMature !== undefined && ev.exitRef.isMature !== r.isMature) {
+      throw new Error(`recovery: replayed close maturity mismatch for ${positionId}: recomputed ${r.isMature} vs recorded ${ev.exitRef.isMature} (fail-closed)`);
+    }
+    if (ev.exitRef?.closeReason !== undefined && ev.exitRef.closeReason !== r.closeReason) {
+      throw new Error(`recovery: replayed close-reason mismatch for ${positionId}: recomputed ${r.closeReason} vs recorded ${ev.exitRef.closeReason} (fail-closed)`);
+    }
+    validateState(r.state);
+    state.accounting = r.state;
+    // R3 §1/§2: durable already-closed evidence + totals parity — the
+    // uninterrupted close loop incremented fundingClosed and recorded the
+    // registry entry for this position; replay applies both exactly once.
+    state.closedPositionIds[positionId] = ev.ts;
+    state.totals.fundingClosed++;
     state.processedEventIds[ev.eventId] = ev.ts;
     return { applied: true };
   }
   // signal_only / duplicates / other non-accounting events: just mark processed.
+  // R3 §2: totals parity — every decision event corresponds to exactly one
+  // signal ingest in the uninterrupted run (signals++ at ingest entry), and
+  // its outcome bucket is derivable from the event itself. A duplicate-marker
+  // event applied here (its original line absent from the ledger — torn
+  // append) maps to the duplicates bucket exactly as the original run did.
+  state.totals.signals++;
+  if (ev.fillStatus === 'rejected') {
+    state.totals.rejected++;
+  } else if (typeof ev.reason === 'string' && ev.reason.includes('duplicate_signal')) {
+    state.totals.duplicates++;
+  } else {
+    state.totals.unfilled++;
+  }
   state.processedEventIds[ev.eventId] = ev.ts;
   return { applied: true };
 }
 
 /**
  * Replay ledger events into a (stale) checkpoint state. Events already in
- * processedEventIds are counted as duplicates and skipped; torn lines
+ * processedEventIds are skipped — silently when the ID was checkpointed
+ * before this pass (the checkpoint's totals already include it), and with a
+ * totals rebuild when the ID was created by an earlier line of the SAME
+ * ledger (an in-batch duplicate: in the uninterrupted run that line was one
+ * duplicate ingest, so signals/duplicates are rebuilt for it). Torn lines
  * (partial writes from a crash mid-append) are skipped and will be re-created
  * naturally when the underlying signal is re-ingested (its event ID was never
- * checkpointed). Order matters: events are applied in ledger order.
+ * checkpointed). Order matters: events are applied in ledger order. Every
+ * applied event rebuilds its operational totals exactly once (R3 §2), so a
+ * fully recovered state's totals match the uninterrupted run and a second
+ * replay is a no-op.
  */
 export function recoverFromLedger(state: PaperOpsState, events: PaperDecisionEvent[]): RecoveryReport {
   const report: RecoveryReport = { applied: 0, skippedDuplicates: 0, replayedOpens: 0, replayedCloses: 0, tornLines: 0 };
+  // R3 §2: IDs present BEFORE this pass are already reflected in the
+  // checkpoint's totals; IDs first seen during this pass that skip later
+  // lines are in-batch duplicates the original run counted.
+  const preExisting = new Set(Object.keys(state.processedEventIds));
   for (const ev of events) {
     if (!ev || typeof ev !== 'object' || typeof ev.eventId !== 'string' || typeof ev.ts !== 'number') {
       report.tornLines++;
@@ -1142,6 +1221,10 @@ export function recoverFromLedger(state: PaperOpsState, events: PaperDecisionEve
     }
     if (state.processedEventIds[ev.eventId] !== undefined) {
       report.skippedDuplicates++;
+      if (!preExisting.has(ev.eventId)) {
+        state.totals.signals++;
+        state.totals.duplicates++;
+      }
       continue;
     }
     const r = applyPaperEventToState(state, ev);

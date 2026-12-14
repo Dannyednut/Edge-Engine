@@ -43,9 +43,13 @@
  *     their referenced position (R2 §1 — replay never closes unrelated
  *     mature positions, so a close event lost from a torn append stays
  *     regenerable) and are reconciled against the recorded P&L and
- *     metadata (fail-closed mismatch abort); events already in the
- *     snapshot's processedEventIds are skipped — no lost events, no
- *     double-applied accounting. Torn trailing lines (crash mid-append)
+ *     metadata (fail-closed mismatch abort); an absent-position close
+ *     fails closed unless the durable closedPositionIds registry verifies
+ *     it as already-closed (R3 §1); applied events rebuild the
+ *     operational totals exactly once so recovered totals match the
+ *     uninterrupted run (R3 §2). Events already in the snapshot's
+ *     processedEventIds are skipped — no lost events, no double-applied
+ *     accounting. Torn trailing lines (crash mid-append)
  *     are skipped and their signals re-ingest naturally.
  *   - ISOLATION (R1 §2): no order-placement, signing, wallet or on-chain
  *     code; the strategy receives a read-only VOOI adapter (bridge) whose
@@ -178,6 +182,13 @@ function loadPaperOpsState(): PaperOpsState | null {
     }
     if (!state.totals || typeof state.totals !== 'object') {
       throw new Error('missing or invalid paper totals');
+    }
+    // R3 §1: the closed-position registry was introduced after the first
+    // persisted baseline — normalize older checkpoints instead of rejecting
+    // them (empty registry = no closed positions recorded yet, which matches
+    // every pre-R3 state: the service has never filled).
+    if (!state.closedPositionIds || typeof state.closedPositionIds !== 'object' || Array.isArray(state.closedPositionIds)) {
+      state.closedPositionIds = {};
     }
   } catch (e) {
     const diag = `${STATE_PATH}.invalid-${Date.now()}`;

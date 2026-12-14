@@ -224,7 +224,7 @@ Crash behavior:
 | --- | --- |
 | after event creation, before persistence | nothing durable; the signal re-ingests (its event ID was never checkpointed) — no loss, no duplicate accounting |
 | after outbox append, before snapshot | events are durable; the next tick (or restart) replays them into the stale checkpoint via `recoverFromLedger` — no lost events, no double-applied mutations |
-| after snapshot update | checkpoint authoritative; replay skips every checkpointed event |
+| after snapshot update | checkpoint authoritative; replay skips every checkpointed event (the close loop marks its close-event IDs too, R3 §1) |
 | during position closure | close events appended first; recovery replays each close for EXACTLY its referenced position (R2 §1 — never other mature positions as a side effect) and reconciles it against its own recorded P&L, maturity and close reason — a mismatch FAILS CLOSED (abort, never silently accepted) |
 
 Replay re-applies the SAME reused accounting deterministically: `entryRef`
@@ -237,6 +237,30 @@ regenerates a durable close event for it (regression-tested with two
 simultaneously mature positions and only the first close line in the
 ledger). A torn trailing ledger line (crash mid-append) is skipped; its
 signal re-ingests naturally and re-appends a complete event.
+
+Recovery-integrity rules (R3):
+
+- **Absent-position closes fail closed (R3 §1).** A not-yet-processed close
+  event whose position is not open is rejected unless it is independently
+  verifiable as already-closed: the state carries a durable
+  `closedPositionIds` registry (positionId → close ts), written by the live
+  close loop and by replay and checkpointed atomically with the accounting.
+  Registry hit → idempotent skip (marked processed, no mutation, no totals
+  change — this also covers dedup-map pruning of old close IDs); no registry
+  entry → forged, malformed, or inconsistent data → abort WITHOUT marking
+  the event processed (regression: an absent-position close with a forged
+  P&L can never be marked processed).
+- **Operational totals are rebuilt by replay (R3 §2).** Each applied event
+  increments exactly the totals the uninterrupted run incremented:
+  `funding_open` → `signals` + `fills`; `funding_close` → `fundingClosed`;
+  `signal_only` → `signals` + its outcome bucket (`rejected`, or
+  `duplicates` for duplicate-marker reasons, else `unfilled`). A duplicate
+  line inside the same ledger (same event ID as an earlier line — the
+  original run's duplicate ingest) rebuilds `signals` + `duplicates` via the
+  skip path; IDs already checkpointed before the pass stay silent (their
+  counts are in the checkpoint's totals). A fully recovered state's totals
+  are equal to the uninterrupted run's (parity-tested across every total),
+  and a second replay is a no-op.
 
 ## 8. Runbook
 

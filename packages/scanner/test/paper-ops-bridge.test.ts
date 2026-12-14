@@ -549,7 +549,8 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(recovered.accounting.fundingPnl).toBeCloseTo(original.accounting.fundingPnl, 9);
     expect(recovered.accounting.feesTotal).toBeCloseTo(original.accounting.feesTotal, 9);
     expect(recovered.accounting.openFundingPositions.length).toBe(0);
-    expect(recovered.totals.fills).toBe(0); // totals are runner counters, not replayed
+    expect(recovered.totals.fills).toBe(1); // R3 §2: totals ARE rebuilt by replay
+    expect(recovered.totals.fundingClosed).toBe(1);
     validateState(recovered.accounting);
     // Replaying the SAME ledger again is a no-op (idempotent).
     const report2 = recoverFromLedger(recovered, events);
@@ -616,10 +617,15 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(recovered.accounting.fundingPnl).toBeCloseTo(ref.accounting.fundingPnl, 9);
     expect(recovered.accounting.feesTotal).toBeCloseTo(ref.accounting.feesTotal, 9);
     validateState(recovered.accounting);
+    // R3 §2: totals parity after the regenerated close — the recovered run's
+    // operational totals match the uninterrupted reference exactly.
+    expect(recovered.totals).toEqual(ref.totals);
+    expect(recovered.totals.fills).toBe(2);
+    expect(recovered.totals.fundingClosed).toBe(2);
   });
 
   it('R2: with the FULL ledger present, EVERY close event is reconciled (no skip-without-check)', () => {
-    const { CLOSE_TS, opens, liveCloses } = twoPositions();
+    const { CLOSE_TS, opens, liveCloses, ref } = twoPositions();
     const fullLedger = [...opens, ...liveCloses];
     const recovered = freshState();
     const report = recoverFromLedger(recovered, fullLedger);
@@ -631,6 +637,8 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     const closed1 = liveCloses[0].exitRef?.pnlUsd ?? 0;
     const closed2 = liveCloses[1].exitRef?.pnlUsd ?? 0;
     expect(recovered.accounting.fundingPnl).toBeCloseTo(closed1 + closed2, 9);
+    // R3 §2: totals parity with the uninterrupted reference run.
+    expect(recovered.totals).toEqual(ref.totals);
     void CLOSE_TS;
   });
 
@@ -693,18 +701,121 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(report.applied).toBe(0);
   });
 
-  it('a close event for an already-closed position is idempotent (marked processed, no mutation)', () => {
+  it('R3: a CHECKPOINTED close (both event IDs in processedEventIds) replays as silent duplicates — no mutation, no totals change', () => {
     const state = freshState();
     const events = fillOnce(state);
-    // The state already applied both mutations in-memory; the open's ID is
-    // checkpointed by ingest, the close's ID is not (close idempotency comes
-    // from the position being gone) — so replay skips the open and applies
-    // (marks) the close exactly once, with no accounting change.
+    // fillOnce applied both mutations in-memory; the close loop now ALSO
+    // marks the close event ID (R3 §1), so the pre-tick replay — which is
+    // what happens after a checkpoint-authoritative restart — skips BOTH
+    // silently and leaves accounting and totals untouched.
+    const totalsBefore = { ...state.totals };
     const report = recoverFromLedger(state, events);
-    expect(report.applied).toBe(1);
-    expect(report.skippedDuplicates).toBe(1);
+    expect(report.applied).toBe(0);
+    expect(report.skippedDuplicates).toBe(2);
     expect(state.accounting.openFundingPositions.length).toBe(0);
     expect(state.accounting.fundingPnl).not.toBe(0);
+    expect(state.totals).toEqual(totalsBefore);
+  });
+
+  it('R3 §1: an absent-position close WITH registry evidence is verified already-closed (idempotent skip, no mutation, no totals change)', () => {
+    const state = freshState();
+    const events = fillOnce(state);
+    const closeEvent = events[1];
+    // Simulate dedup-map pruning: the position is closed and durably
+    // registered (closedPositionIds), but the close event ID is no longer in
+    // the capped processedEventIds map.
+    expect(state.closedPositionIds[closeEvent.positionId as string]).toBeDefined();
+    delete state.processedEventIds[closeEvent.eventId];
+    const totalsBefore = { ...state.totals };
+    const report = recoverFromLedger(state, [closeEvent]);
+    // Independently verifiable already-closed path: marked processed, no
+    // accounting mutation, no totals change (the original close counted).
+    expect(report.applied).toBe(1);
+    expect(state.accounting.openFundingPositions.length).toBe(0);
+    expect(state.accounting.fundingPnl).not.toBe(0);
+    expect(state.totals).toEqual(totalsBefore);
+  });
+
+  it('R3 REGRESSION: an absent-position close with a FORGED P&L (no registry evidence) FAILS CLOSED — never marked processed', () => {
+    const state = freshState(); // nothing open, empty registry
+    const forged = {
+      eventId: 'forged-absent-close',
+      ts: NOW + DEFAULT_FUNDING_MATURITY_MS,
+      strategyId: 'perp_funding',
+      asset: 'ETH',
+      longVenue: '',
+      shortVenue: '',
+      fillStatus: 'simulated_fill' as const,
+      decisionKind: 'funding_close' as const,
+      accountingApplied: true,
+      positionId: `fund-${NOW}-ETH`,
+      sourceTs: null,
+      freshness: 'not-applicable' as const,
+      netAprBasis: 'not-applicable' as const,
+      annualizationBasis: 'not-applicable' as const,
+      economicsLabel: 'not-applicable' as const,
+      source: 'paper-accounting',
+      netApr: null,
+      priceSpreadPct: null,
+      longOiUsd: null,
+      shortOiUsd: null,
+      confidence: null,
+      reason: 'maturity_reached',
+      exitRef: { pnlUsd: 999_999, isMature: true, closeReason: 'maturity_reached', holdHours: 24 },
+    };
+    expect(() => recoverFromLedger(state, [forged])).toThrow(/not open and has no closed-position record/);
+    // The forged event was NEVER marked processed and mutated nothing.
+    expect(state.processedEventIds['forged-absent-close']).toBeUndefined();
+    expect(state.accounting.openFundingPositions.length).toBe(0);
+    expect(state.totals.fundingClosed).toBe(0);
+    expect(state.totals.fills).toBe(0);
+    // A duplicate close under a DIFFERENT event ID for a closed position
+    // without registry evidence fails closed the same way.
+    const state2 = freshState();
+    const events2 = fillOnce(state2);
+    delete state2.closedPositionIds[events2[1].positionId as string]; // strip the evidence
+    delete state2.processedEventIds[events2[1].eventId]; // and the dedup ID
+    expect(() => recoverFromLedger(state2, [events2[1]])).toThrow(/not open and has no closed-position record/);
+  });
+
+  it('R3 §2: full-ledger recovery rebuilds ALL operational totals to parity with the uninterrupted run; a second replay is a no-op', () => {
+    const ref = freshState();
+    // 1. a fill (signals++, fills++)
+    const fillSig = eligibleSignal({ vooiExecution: validEvidence() });
+    const e1 = ingestPerpFundingSignal(ref, fillSig, NOW, fillOpts()).event;
+    // 2. an unfilled observation (signals++, unfilled++) — distinct identity
+    const e2 = ingestPerpFundingSignal(ref, eligibleSignal({ asset: 'ETH', netApr: 0.05, priceSpreadPct: 0.02, longOiUsd: 900_000, shortOiUsd: 800_000, sharpeAsOf: NOW - 30_000 }), NOW + 1_000).event;
+    expect(e2.decisionKind).toBe('signal_only');
+    // 3. a rejected suppressed strategy (signals++, rejected++)
+    const e3 = ingestStrategySignal(ref, 'pt_khype_yield_arb', eligibleSignal({ asset: 'SOL', netApr: 0.2, priceSpreadPct: 0.3, longOiUsd: 700_000, shortOiUsd: 600_000, sharpeAsOf: NOW - 45_000 }), NOW + 2_000).event;
+    expect(e3.fillStatus).toBe('rejected');
+    // 4. a duplicate re-ingest of signal 1 (signals++, duplicates++) — same
+    //    content → same eventId → a second ledger line with that ID.
+    const e4 = ingestPerpFundingSignal(ref, fillSig, NOW + 3_000, fillOpts()).event;
+    expect(e4.eventId).toBe(e1.eventId);
+    // 5. close the position (fundingClosed++)
+    const closes = closeMaturePaperPositions(ref, NOW + DEFAULT_FUNDING_MATURITY_MS).events;
+    const ledger = [e1, e2, e3, e4, ...closes];
+
+    const rec = freshState();
+    const report = recoverFromLedger(rec, ledger);
+    // open + unfilled + rejected + close applied; the duplicate line skipped
+    // as an IN-BATCH duplicate (its totals rebuilt via the skip path).
+    expect(report.applied).toBe(4);
+    expect(report.skippedDuplicates).toBe(1);
+    // Full totals parity with the uninterrupted run.
+    expect(rec.totals).toEqual(ref.totals);
+    expect(ref.totals).toEqual({ signals: 4, fills: 1, unfilled: 1, rejected: 1, duplicates: 1, fundingClosed: 1 });
+    // Accounting parity too.
+    expect(rec.accounting.fundingPnl).toBeCloseTo(ref.accounting.fundingPnl, 9);
+    expect(rec.accounting.feesTotal).toBeCloseTo(ref.accounting.feesTotal, 9);
+    expect(rec.accounting.openFundingPositions.length).toBe(0);
+    // R3 §2: a SECOND replay is a no-op — idempotent, totals unchanged.
+    const totalsAfterFirst = { ...rec.totals };
+    const report2 = recoverFromLedger(rec, ledger);
+    expect(report2.applied).toBe(0);
+    expect(report2.skippedDuplicates).toBe(5);
+    expect(rec.totals).toEqual(totalsAfterFirst);
   });
 });
 
