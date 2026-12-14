@@ -47,6 +47,7 @@ import {
   calcFundingReversal,
   calcSlippage,
   tryOpenFundingPosition,
+  closeFundingPosition,
   closeMatureFundingPositions,
   checkOpportunityCapture,
   recordOpportunityCapture,
@@ -628,17 +629,22 @@ export function netAprTo1hSpreadPct(netApr: number): number {
   return (netApr * 100) / ANNUALIZATION_HOURS;
 }
 
-// ─── Fill mode (R1: observation-only until re-review) ─────────────────
+// ─── Fill authorization (R2 §3: hard-disabled; NO env switch) ─────────
 /**
- * Paper fills are DISABLED by default: the service runs in observation mode
- * until the corrected fill criteria (execution evidence + economics
- * semantics) are reviewed by the Supervisor (EM-OPS-003-R1 operating
- * restrictions). Fail-closed parse: only the literal '1' enables fills.
+ * Paper fills are HARD-DISABLED: the deployed paper service runs in
+ * observation mode until the Principal explicitly authorizes fills. This
+ * constant is a reviewed CODE change — deliberately NOT a caller-controlled
+ * environment variable (R2 §3): an inherited PAPER_FILLS_ENABLED=1 (or any
+ * env var) cannot arm fills. The ingest gate requires BOTH this constant
+ * AND the per-call `fillsEnabled` flag.
+ *
+ * `authorizeOverrideForTests` exists so tests can exercise the fill path
+ * (proving the gate logic is CORRECT for the day fills are authorized)
+ * without any runtime switch: it is an explicit, greppable parameter the
+ * deployed runner never passes (source-scanned). Do not enable fills here
+ * as part of a correction — that requires Principal authorization.
  */
-export const PAPER_FILLS_DEFAULT = false;
-export function parseFillsEnabled(raw: string | undefined): boolean {
-  return raw === '1';
-}
+export const PAPER_FILLS_AUTHORIZED: false = false;
 
 export interface IngestResult {
   state: PaperOpsState;
@@ -650,17 +656,17 @@ export interface IngestResult {
 /**
  * Ingest one eligible-strategy signal: dedup → classify → fills-gate →
  * (fill) apply the REUSED funding-carry accounting. Every outcome produces a
- * decision event. `opts.fillsEnabled` defaults to FALSE (observation-only
- * mode, R1): a signal that passes every classification gate is still
- * unfilled with an explicit reason until fills are re-enabled. Fail-closed:
- * after any accounting mutation the capital invariant is re-validated; an
- * invalid state aborts before any write.
+ * decision event. Fills require the hard-coded `PAPER_FILLS_AUTHORIZED`
+ * constant AND `opts.fillsEnabled` — neither alone suffices, so observation
+ * mode is not caller-overridable (R2 §3). Fail-closed: after any accounting
+ * mutation the capital invariant is re-validated; an invalid state aborts
+ * before any write.
  */
 export function ingestPerpFundingSignal(
   stateIn: PaperOpsState,
   a: PerpFundingSignal,
   now: number,
-  opts: { maxFundingPerTick?: number; tickTs?: number; fillsEnabled?: boolean } = {},
+  opts: { maxFundingPerTick?: number; tickTs?: number; fillsEnabled?: boolean; authorizeOverrideForTests?: boolean } = {},
 ): IngestResult {
   const state = stateIn;
   state.totals.signals++;
@@ -713,17 +719,23 @@ export function ingestPerpFundingSignal(
     };
   }
 
-  // Fill-mode gate (R1): observation-only by default — even a fully-evidenced
-  // signal is unfilled with an explicit reason until fills are re-enabled
-  // after Supervisor re-review of the corrected criteria.
-  if (opts.fillsEnabled !== true) {
+  // Fill-authorization gate (R2 §3): fills are HARD-DISABLED — they require
+  // BOTH the hard-coded PAPER_FILLS_AUTHORIZED constant (a reviewed code
+  // change, never an env var) AND the per-call fillsEnabled flag. An
+  // inherited PAPER_FILLS_ENABLED=1 or any caller-controlled switch cannot
+  // arm fills; the explicit test-only override is never set by the runner
+  // (source-scanned). The service stays observation-only until the Principal
+  // authorizes otherwise.
+  const fillsActive = opts.fillsEnabled === true &&
+    (PAPER_FILLS_AUTHORIZED || opts.authorizeOverrideForTests === true);
+  if (!fillsActive) {
     state.totals.unfilled++;
     state.processedEventIds[eventId] = now;
     pruneProcessed(state);
     return {
       state,
       applied: false,
-      event: { ...base, fillStatus: 'unfilled', decisionKind: 'signal_only', reason: 'fills_disabled: paper service runs observation-only until the corrected fill criteria are reviewed (R1)', accountingApplied: false },
+      event: { ...base, fillStatus: 'unfilled', decisionKind: 'signal_only', reason: 'fills_disabled: paper service runs observation-only — fills are hard-disabled until the Principal explicitly authorizes; no environment variable can arm them (R2 §3)', accountingApplied: false },
     };
   }
 
@@ -891,7 +903,7 @@ export function ingestStrategySignal(
   strategyId: string,
   signal: PerpFundingSignal,
   now: number,
-  opts: { maxFundingPerTick?: number; fillsEnabled?: boolean } = {},
+  opts: { maxFundingPerTick?: number; fillsEnabled?: boolean; authorizeOverrideForTests?: boolean } = {},
 ): IngestResult {
   if (!isPaperEligibleStrategy(strategyId)) {
     state.totals.signals++;
@@ -985,14 +997,16 @@ export type { FundingPosition, AccountingState };
  * two lists cover the identical variable set.
  */
 export const PAPER_LIVE_EXECUTION_ENV_VARS: readonly string[] = [
-  'AGENT_HYPE_PRIVKEY',    // HyperCore signer key (executor-evm, euler-lending-executor)
-  'AGENT_EVM_PRIVATE_KEY', // HyperEVM signer key
-  'PUMPAPI_PRIVATE_KEY',   // Solana signer key
-  'SOLANA_PRIVATE_KEY',    // Solana signer key (alt name)
-  'VOOI_API_TOKEN',        // authorizes placeArbitrageOrder / cancelArbitrageOrder / createBot
-  'AUTO_EXECUTE',          // funding-combined-runner live-execution flag
-  'DRY_RUN',               // execution-mode flag: must be absent, not merely true
-  'EDGE_EXECUTION_AUTH',   // execution authorization scope material
+  'AGENT_HYPE_PRIVKEY',     // HyperCore signer key (executor-evm, euler-lending-executor)
+  'AGENT_EVM_PRIVATE_KEY',  // HyperEVM signer key
+  'PUMPAPI_PRIVATE_KEY',    // Solana signer key
+  'SOLANA_PRIVATE_KEY',     // Solana signer key (alt name)
+  'POLYMARKET_WALLET_PK',   // Polymarket wallet signing key (R2 §4 — unused by paper, never carried)
+  'VOOI_API_TOKEN',         // authorizes placeArbitrageOrder / cancelArbitrageOrder / createBot
+  'AUTO_EXECUTE',           // funding-combined-runner live-execution flag
+  'DRY_RUN',                // execution-mode flag: must be absent, not merely true
+  'EDGE_EXECUTION_AUTH',    // execution authorization scope material
+  'PAPER_FILLS_ENABLED',    // fills-arming switch (R2 §3): inert in current code (hard-disabled), scrubbed as defense in depth
 ];
 /** Defensive pattern sweep — any wallet/signer-shaped variable is stripped too. */
 export const PAPER_LIVE_EXECUTION_ENV_PATTERN = /PRIVATE_KEY|PRIVKEY|MNEMONIC/i;
@@ -1076,16 +1090,30 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
     return { applied: true };
   }
   if (ev.decisionKind === 'funding_close') {
-    const open = state.accounting.openFundingPositions.find((p) => p.id === ev.positionId);
+    const positionId = typeof ev.positionId === 'string' && ev.positionId.length > 0 ? ev.positionId : null;
+    if (positionId === null) {
+      throw new Error(`recovery: funding_close event ${ev.eventId} has no positionId (fail-closed)`);
+    }
+    const open = state.accounting.openFundingPositions.find((p) => p.id === positionId);
     if (open) {
-      const r = closeMatureFundingPositions(state.accounting, ev.ts);
-      const closedEv = r.closed.find((c) => c.positionId === ev.positionId);
-      if (!closedEv) {
-        throw new Error(`recovery: replay of close ${ev.eventId} did not close ${ev.positionId} at ts=${ev.ts} (fail-closed)`);
-      }
+      // R2 §1: close EXACTLY the event's referenced position — never other
+      // mature positions as a side effect. closeMatureFundingPositions (the
+      // LIVE loop) closes every mature position; replaying a single event
+      // through it could silently close positions whose close events were
+      // lost from a torn append, so those events could never be regenerated.
+      // The single-position close keeps every such position OPEN — the live
+      // close loop then emits a durable close event for it.
+      const r = closeFundingPosition(state.accounting, positionId, ev.ts);
+      // Reconcile THIS event's own P&L and metadata — fail-closed.
       const recorded = ev.exitRef?.pnlUsd;
-      if (typeof recorded !== 'number' || !Number.isFinite(recorded) || Math.abs(closedEv.pnl - recorded) > 1e-9) {
-        throw new Error(`recovery: replayed close P&L mismatch for ${ev.positionId}: recomputed ${closedEv.pnl} vs recorded ${recorded} (fail-closed)`);
+      if (typeof recorded !== 'number' || !Number.isFinite(recorded) || Math.abs(r.pnl - recorded) > 1e-9) {
+        throw new Error(`recovery: replayed close P&L mismatch for ${positionId}: recomputed ${r.pnl} vs recorded ${recorded} (fail-closed)`);
+      }
+      if (ev.exitRef?.isMature !== undefined && ev.exitRef.isMature !== r.isMature) {
+        throw new Error(`recovery: replayed close maturity mismatch for ${positionId}: recomputed ${r.isMature} vs recorded ${ev.exitRef.isMature} (fail-closed)`);
+      }
+      if (ev.exitRef?.closeReason !== undefined && ev.exitRef.closeReason !== r.closeReason) {
+        throw new Error(`recovery: replayed close-reason mismatch for ${positionId}: recomputed ${r.closeReason} vs recorded ${ev.exitRef.closeReason} (fail-closed)`);
       }
       validateState(r.state);
       state.accounting = r.state;

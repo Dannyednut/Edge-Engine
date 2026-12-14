@@ -334,38 +334,59 @@ describe('R1 §2 — fake .env: config rehydration cannot re-arm the paper runti
     writeFileSync(join(fakeRoot, '.env'), [
       'VOOI_API_TOKEN=rehydrated-order-token',
       'AGENT_HYPE_PRIVKEY=rehydrated-signer',
+      'POLYMARKET_WALLET_PK=rehydrated-polymarket-wallet',
       'EDGE_EXECUTION_AUTH=rehydrated-scope',
+      'PAPER_FILLS_ENABLED=1',
       'KEEP_ME=config-only-var',
     ].join('\n'));
 
     // Start clean: the test process env must not already carry these.
     delete process.env.VOOI_API_TOKEN;
     delete process.env.AGENT_HYPE_PRIVKEY;
+    delete process.env.POLYMARKET_WALLET_PK;
     delete process.env.EDGE_EXECUTION_AUTH;
+    delete process.env.PAPER_FILLS_ENABLED;
     delete process.env.KEEP_ME;
 
     const cfg = preparePaperRuntime(fakeRoot);
 
     // loadConfig DID rehydrate the secrets (proving the vector exists):
     expect(cfg.apis.vooi.apiToken).toBe('rehydrated-order-token');
-    // ...and the runtime preparation scrubbed them from the process env —
-    // the paper runtime carries no order token and no signer capability.
+    // R2 §4: the loader also rehydrated the Polymarket wallet key into the
+    // config object — preparePaperRuntime strips it from the returned cfg:
+    expect(process.env.POLYMARKET_WALLET_PK).toBeUndefined();
+    expect(cfg.apis.polymarket.walletPrivateKey).toBeUndefined();
+    // ...and the runtime preparation scrubbed everything from the env —
+    // the paper runtime carries no order token, no signer capability, and
+    // R2 §3: an inherited PAPER_FILLS_ENABLED=1 is scrubbed too (fills are
+    // hard-disabled by the bridge constant regardless).
     expect(process.env.VOOI_API_TOKEN).toBeUndefined();
     expect(process.env.AGENT_HYPE_PRIVKEY).toBeUndefined();
     expect(process.env.EDGE_EXECUTION_AUTH).toBeUndefined();
+    expect(process.env.PAPER_FILLS_ENABLED).toBeUndefined();
     // Non-execution configuration survives the scrub.
     expect(process.env.KEEP_ME).toBe('config-only-var');
     // Cleanup: do not leak the rehydrated vars into other tests.
     delete process.env.KEEP_ME;
   });
 
-  it('the runner source never passes an order token into the VOOI client and never reads cfg.apis.vooi', () => {
+  it('the runner source never passes an order token into the VOOI client, never reads cfg.apis.vooi, and has NO fills env knob', () => {
     const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
     const code = strip(readFileSync(join(ROOT, 'packages/scanner/src/runners/paper-ops.ts'), 'utf8'));
     expect(code.includes('apiToken')).toBe(false);
     expect(code.includes('cfg.apis.vooi')).toBe(false);
     expect(code.includes('new VooiClient({})')).toBe(true);
     expect(code.includes('preparePaperRuntime')).toBe(true);
+    // R2 §3: no fills env knob — an inherited PAPER_FILLS_ENABLED=1 has no
+    // code path to reach.
+    expect(code.includes('PAPER_FILLS_ENABLED')).toBe(false);
+    expect(code.includes('parseFillsEnabled')).toBe(false);
+    expect(code.includes('fillsEnabled: PAPER_FILLS_AUTHORIZED')).toBe(true);
+    // R2 §2: outcomes are reset before every scan.
+    expect(code.includes("handle.outcomes.sharpe = 'skipped'")).toBe(true);
+    expect(code.includes("handle.outcomes.vooi = 'skipped'")).toBe(true);
+    // R2 §4: the returned config's unused wallet key is stripped.
+    expect(code.includes('walletPrivateKey = undefined')).toBe(true);
   });
 
   it('the read-only VOOI adapter safeguard is preserved (one own property, no order methods)', () => {

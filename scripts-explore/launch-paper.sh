@@ -61,10 +61,12 @@ PAPER_LIVE_ENV_VARS=(
   AGENT_EVM_PRIVATE_KEY   # HyperEVM signer key
   PUMPAPI_PRIVATE_KEY     # Solana signer key
   SOLANA_PRIVATE_KEY      # Solana signer key (alt name)
+  POLYMARKET_WALLET_PK    # Polymarket wallet signing key (R2 §4 — unused by paper, never carried)
   VOOI_API_TOKEN          # authorizes placeArbitrageOrder / cancelArbitrageOrder / createBot
   AUTO_EXECUTE            # funding-combined-runner live-execution flag
   DRY_RUN                 # execution-mode flag: must be absent, not merely true
   EDGE_EXECUTION_AUTH     # execution authorization scope material
+  PAPER_FILLS_ENABLED     # fills-arming switch (R2 §3): inert in current code (hard-disabled), scrubbed as defense in depth
 )
 paper_sanitize_env() {
   local v

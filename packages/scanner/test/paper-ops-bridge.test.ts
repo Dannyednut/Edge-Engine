@@ -32,8 +32,7 @@ import {
   scrubLiveExecutionEnv,
   PAPER_ELIGIBLE_STRATEGIES,
   PAPER_STRATEGY_DISPOSITIONS,
-  PAPER_FILLS_DEFAULT,
-  parseFillsEnabled,
+  PAPER_FILLS_AUTHORIZED,
   PAPER_LIVE_EXECUTION_ENV_VARS,
   PERP_MIN_NET_APR,
   MIN_LEG_OI_USD,
@@ -97,6 +96,17 @@ function eligibleSignal(over: Partial<PerpFundingSignal> = {}): PerpFundingSigna
 
 function freshState(startingCapital = 100_000): PaperOpsState {
   return createPaperOpsState(startingCapital);
+}
+
+/**
+ * Test-only fill authorization: exercises the fill path while the bridge
+ * constant PAPER_FILLS_AUTHORIZED is false. The deployed runner never passes
+ * `authorizeOverrideForTests` (source-scanned), so the service posture stays
+ * observation-only; this keeps the gate LOGIC verified for the day the
+ * Principal authorizes fills.
+ */
+function fillOpts() {
+  return { fillsEnabled: true as const, authorizeOverrideForTests: true as const };
 }
 
 describe('EM-OPS-003 §1 — strategy allowlist and exclusions', () => {
@@ -249,24 +259,29 @@ describe('R1 §1 — fill eligibility requires actual execution evidence', () =>
     // Positive control for the evidence gate: classification passes ONLY
     // when every execution input is present (fills still require the
     // service-level flag — see the fill-mode section).
-    const r = ingestPerpFundingSignal(freshState(), eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    const r = ingestPerpFundingSignal(freshState(), eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     expect(r.event.fillStatus).toBe('simulated_fill');
     // And without evidence the same signal never classifies as fillable.
-    const r2 = ingestPerpFundingSignal(freshState(), eligibleSignal(), NOW, { fillsEnabled: true });
+    const r2 = ingestPerpFundingSignal(freshState(), eligibleSignal(), NOW, fillOpts());
     expect(r2.event.fillStatus).toBe('unfilled');
     expect(r2.event.reason).toContain('no_execution_evidence');
   });
 });
 
-describe('R1 fill mode — observation-only by default (PAPER_FILLS_ENABLED absent)', () => {
-  it('PAPER_FILLS_DEFAULT is false and the parse is fail-closed (only literal "1" enables)', () => {
-    expect(PAPER_FILLS_DEFAULT).toBe(false);
-    expect(parseFillsEnabled(undefined)).toBe(false);
-    expect(parseFillsEnabled('')).toBe(false);
-    expect(parseFillsEnabled('0')).toBe(false);
-    expect(parseFillsEnabled('true')).toBe(false);
-    expect(parseFillsEnabled('yes')).toBe(false);
-    expect(parseFillsEnabled('1')).toBe(true);
+describe('R2 §3 — fills are HARD-DISABLED (no env switch can arm them)', () => {
+  it('PAPER_FILLS_AUTHORIZED is the literal false constant (a reviewed code change, not a runtime switch)', () => {
+    expect(PAPER_FILLS_AUTHORIZED).toBe(false);
+  });
+
+  it('REGRESSION: fillsEnabled=true WITHOUT the test override (any caller/env-supplied switch) is INERT', () => {
+    const state = freshState();
+    const r = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    expect(r.applied).toBe(false);
+    expect(r.event.fillStatus).toBe('unfilled');
+    expect(r.event.reason).toContain('fills_disabled');
+    expect(r.event.reason).toContain('hard-disabled');
+    expect(state.accounting.openFundingPositions.length).toBe(0);
+    expect(state.totals.fills).toBe(0);
   });
 
   it('even a fully-evidenced signal is unfilled while fills are disabled — recorded with reason + provenance', () => {
@@ -291,14 +306,23 @@ describe('R1 fill mode — observation-only by default (PAPER_FILLS_ENABLED abse
     expect(r.event.reason).toContain('fills_disabled');
   });
 
-  it('with fills explicitly enabled AND complete evidence, the signal fills through the reused accounting', () => {
+  it('with the explicit test-only override AND complete evidence, the signal fills through the reused accounting (gate logic stays verified)', () => {
     const state = freshState();
-    const r = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    const r = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     expect(r.applied).toBe(true);
     expect(r.event.fillStatus).toBe('simulated_fill');
     expect(r.event.decisionKind).toBe('funding_open');
     expect(state.accounting.openFundingPositions.length).toBe(1);
     expect(state.accounting.capital.reserved).toBe(5000);
+  });
+
+  it('the runner source contains NO fills env knob (PAPER_FILLS_ENABLED is never consulted)', () => {
+    const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const runner = strip(readFileSync(join(ROOT, 'packages/scanner/src/runners/paper-ops.ts'), 'utf8'));
+    expect(runner.includes('PAPER_FILLS_ENABLED')).toBe(false);
+    expect(runner.includes('parseFillsEnabled')).toBe(false);
+    // The real io posture derives from the constant, not the environment.
+    expect(runner.includes('fillsEnabled: PAPER_FILLS_AUTHORIZED')).toBe(true);
   });
 });
 
@@ -381,11 +405,7 @@ describe('EM-OPS-003 §6 (R1-revised) — stale, incomplete, malformed, gross-on
   });
 });
 
-describe('EM-OPS-003 §6 — fees, slippage, funding, and position accounting (reused cost model; fills enabled)', () => {
-  function fillOpts() {
-    return { fillsEnabled: true as const };
-  }
-
+describe('EM-OPS-003 §6 — fees, slippage, funding, and position accounting (reused cost model; test-authorized fills)', () => {
   it('a fully-evidenced, fills-enabled signal produces one simulated funding fill through the REUSED accounting', () => {
     const state = freshState();
     const r = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
@@ -464,9 +484,9 @@ describe('EM-OPS-003 §6 — fees, slippage, funding, and position accounting (r
 describe('EM-OPS-003 §6 — duplicate processing and restart recovery are idempotent', () => {
   it('the exact same signal (same source observation) is deduped by eventId — one fill only', () => {
     const state = freshState();
-    const first = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    const first = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     expect(first.applied).toBe(true);
-    const second = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW + 1000, { fillsEnabled: true });
+    const second = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW + 1000, fillOpts());
     expect(second.applied).toBe(false);
     expect(second.event.reason).toContain('duplicate_signal');
     expect(state.totals.duplicates).toBe(1);
@@ -478,8 +498,8 @@ describe('EM-OPS-003 §6 — duplicate processing and restart recovery are idemp
 
   it('a distinct source observation of the same opportunity is cooldown-gated (no double capture)', () => {
     const state = freshState();
-    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
-    const later = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence(), sharpeAsOf: NOW + 120_000 }), NOW + 120_000, { fillsEnabled: true });
+    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
+    const later = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence(), sharpeAsOf: NOW + 120_000 }), NOW + 120_000, fillOpts());
     expect(later.applied).toBe(false);
     expect(later.event.reason).toContain('opportunity_cooldown');
     expect(state.accounting.openFundingPositions.length).toBe(1);
@@ -487,13 +507,13 @@ describe('EM-OPS-003 §6 — duplicate processing and restart recovery are idemp
 
   it('restart recovery: JSON round-trip of the snapshot preserves dedup and accounting (no double accounting)', () => {
     const state = freshState();
-    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     // Simulate a restart: serialize → deserialize → validate (fail-closed path).
     const roundTripped = JSON.parse(JSON.stringify(state)) as PaperOpsState;
     validateState(roundTripped.accounting);
     expect(roundTripped.accounting.openFundingPositions.length).toBe(1);
     // The same signal seen again after restart is still deduped.
-    const again = ingestPerpFundingSignal(roundTripped, eligibleSignal({ vooiExecution: validEvidence() }), NOW + 2000, { fillsEnabled: true });
+    const again = ingestPerpFundingSignal(roundTripped, eligibleSignal({ vooiExecution: validEvidence() }), NOW + 2000, fillOpts());
     expect(again.applied).toBe(false);
     expect(again.event.reason).toContain('duplicate_signal');
     expect(roundTripped.accounting.openFundingPositions.length).toBe(1);
@@ -508,7 +528,7 @@ describe('EM-OPS-003 §6 — duplicate processing and restart recovery are idemp
 
 describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () => {
   function fillOnce(state: PaperOpsState): PaperDecisionEvent[] {
-    const open = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    const open = ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     const close = closeMaturePaperPositions(state, NOW + DEFAULT_FUNDING_MATURITY_MS);
     return [open.event, ...close.events];
   }
@@ -540,7 +560,7 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
 
   it('replaying only the open (close event lost scenario) re-opens deterministically; the position can then close normally', () => {
     const original = freshState();
-    const openEvent = ingestPerpFundingSignal(original, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true }).event;
+    const openEvent = ingestPerpFundingSignal(original, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts()).event;
     // Reference: the original lifecycle, closed normally.
     closeMaturePaperPositions(original, NOW + DEFAULT_FUNDING_MATURITY_MS);
     const recovered = freshState();
@@ -554,9 +574,84 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(c.events[0].exitRef?.pnlUsd).toBeCloseTo(original.accounting.fundingPnl, 9);
   });
 
+  /** Two simultaneously open positions (BTC + ETH), both mature at T_CLOSE. */
+  function twoPositions() {
+    const CLOSE_TS = NOW + DEFAULT_FUNDING_MATURITY_MS;
+    const mk = (asset: string, price: number) =>
+      ingestPerpFundingSignal(
+        freshState(),
+        eligibleSignal({ asset, vooiExecution: validEvidence({ longPrice: price, shortPrice: price - 1 }) }),
+        NOW,
+        fillOpts(),
+      ).event;
+    // Reference run: open both, close both in one live tick (the real loop).
+    const ref = freshState();
+    const opens = [mk('BTC', 60_000), mk('ETH', 3_000)];
+    recoverFromLedger(ref, opens);
+    const liveCloses = closeMaturePaperPositions(ref, CLOSE_TS);
+    return { CLOSE_TS, opens, liveCloses: liveCloses.events, ref };
+  }
+
+  it('R2 REGRESSION: torn ledger with only the FIRST close event → recovery closes EXACTLY that position; the other stays OPEN so its close event regenerates (no lost events)', () => {
+    const { CLOSE_TS, opens, liveCloses, ref } = twoPositions();
+    expect(liveCloses.length).toBe(2);
+    // Torn append: only the first close line made it to the ledger.
+    const tornLedger = [...opens, liveCloses[0]];
+    const recovered = freshState();
+    const report = recoverFromLedger(recovered, tornLedger);
+    expect(report.applied).toBe(3);
+    // Exactly ONE position was closed by replay — its own, with reconciliation.
+    expect(recovered.accounting.openFundingPositions.length).toBe(1);
+    expect(recovered.accounting.openFundingPositions[0].id).toBe(liveCloses[1].positionId);
+    const closedPnl = recovered.accounting.fundingPnl;
+    expect(closedPnl).toBeCloseTo(liveCloses[0].exitRef?.pnlUsd ?? Number.NaN, 9);
+    // The live close loop regenerates the missing close event — P&L matches
+    // the reference run exactly (no economics drift from the crash).
+    const regenerated = closeMaturePaperPositions(recovered, CLOSE_TS);
+    expect(regenerated.events.length).toBe(1);
+    expect(regenerated.events[0].positionId).toBe(liveCloses[1].positionId);
+    expect(regenerated.events[0].exitRef?.pnlUsd).toBeCloseTo(liveCloses[1].exitRef?.pnlUsd ?? Number.NaN, 9);
+    // Final state matches the uninterrupted reference run.
+    expect(recovered.accounting.openFundingPositions.length).toBe(0);
+    expect(recovered.accounting.fundingPnl).toBeCloseTo(ref.accounting.fundingPnl, 9);
+    expect(recovered.accounting.feesTotal).toBeCloseTo(ref.accounting.feesTotal, 9);
+    validateState(recovered.accounting);
+  });
+
+  it('R2: with the FULL ledger present, EVERY close event is reconciled (no skip-without-check)', () => {
+    const { CLOSE_TS, opens, liveCloses } = twoPositions();
+    const fullLedger = [...opens, ...liveCloses];
+    const recovered = freshState();
+    const report = recoverFromLedger(recovered, fullLedger);
+    expect(report.applied).toBe(4);
+    expect(report.replayedOpens).toBe(2);
+    expect(report.replayedCloses).toBe(2);
+    // Both positions closed; combined P&L identical to the live run.
+    expect(recovered.accounting.openFundingPositions.length).toBe(0);
+    const closed1 = liveCloses[0].exitRef?.pnlUsd ?? 0;
+    const closed2 = liveCloses[1].exitRef?.pnlUsd ?? 0;
+    expect(recovered.accounting.fundingPnl).toBeCloseTo(closed1 + closed2, 9);
+    void CLOSE_TS;
+  });
+
+  it('R2: a TAMPERED SECOND close event now FAILS CLOSED too (previously it was skipped without checking)', () => {
+    const { CLOSE_TS, opens, liveCloses } = twoPositions();
+    const secondTampered = {
+      ...liveCloses[1],
+      exitRef: { ...(liveCloses[1].exitRef as { pnlUsd: number; isMature: boolean; closeReason: string; holdHours: number }), pnlUsd: 999_999 },
+    };
+    const recovered = freshState();
+    recoverFromLedger(recovered, [...opens, liveCloses[0]]);
+    expect(() => recoverFromLedger(recovered, [secondTampered])).toThrow(/P&L mismatch/);
+    // Fail-closed: the tampered event left the position open.
+    expect(recovered.accounting.openFundingPositions.length).toBe(1);
+    expect(recovered.accounting.openFundingPositions[0].id).toBe(liveCloses[1].positionId);
+    void CLOSE_TS;
+  });
+
   it('a replayed close with a recorded-P&L mismatch FAILS CLOSED (never silently accepts)', () => {
     const state = freshState();
-    const [openEvent] = [ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true }).event];
+    const [openEvent] = [ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts()).event];
     recoverFromLedger(state, [openEvent]);
     const tampered = {
       eventId: 'tampered-close-event',
@@ -613,24 +708,26 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
   });
 });
 
-describe('R1 §2 — live-execution env scrub (config rehydration cannot re-arm the paper runtime)', () => {
-  it('scrubLiveExecutionEnv removes order tokens, signer keys and execution flags, with a pattern sweep', () => {
+describe('R1 §2 / R2 §3+§4 — live-execution env scrub (config rehydration cannot re-arm the paper runtime)', () => {
+  it('scrubLiveExecutionEnv removes order tokens, signer keys, wallet keys and execution flags, with a pattern sweep', () => {
     const env: Record<string, string | undefined> = {
       VOOI_API_TOKEN: 'order-token',
       AGENT_HYPE_PRIVKEY: 'signer',
       AGENT_EVM_PRIVATE_KEY: 'signer2',
       PUMPAPI_PRIVATE_KEY: 'signer3',
       SOLANA_PRIVATE_KEY: 'signer4',
+      POLYMARKET_WALLET_PK: 'polymarket-wallet',
       AUTO_EXECUTE: 'true',
       DRY_RUN: 'true',
       EDGE_EXECUTION_AUTH: 'scope',
+      PAPER_FILLS_ENABLED: '1',
       NEW_WALLET_PRIVATE_KEY: 'leak-attempt',
       MY_MNEMONIC: 'leak-attempt-2',
       PAPER_SCAN_INTERVAL_MS: '60000',
       PATH: '/usr/bin',
     };
     const removed = scrubLiveExecutionEnv(env);
-    for (const k of ['VOOI_API_TOKEN', 'AGENT_HYPE_PRIVKEY', 'AGENT_EVM_PRIVATE_KEY', 'PUMPAPI_PRIVATE_KEY', 'SOLANA_PRIVATE_KEY', 'AUTO_EXECUTE', 'DRY_RUN', 'EDGE_EXECUTION_AUTH', 'NEW_WALLET_PRIVATE_KEY', 'MY_MNEMONIC']) {
+    for (const k of ['VOOI_API_TOKEN', 'AGENT_HYPE_PRIVKEY', 'AGENT_EVM_PRIVATE_KEY', 'PUMPAPI_PRIVATE_KEY', 'SOLANA_PRIVATE_KEY', 'POLYMARKET_WALLET_PK', 'AUTO_EXECUTE', 'DRY_RUN', 'EDGE_EXECUTION_AUTH', 'PAPER_FILLS_ENABLED', 'NEW_WALLET_PRIVATE_KEY', 'MY_MNEMONIC']) {
       expect(env[k], k).toBeUndefined();
       expect(removed).toContain(k);
     }
@@ -686,7 +783,7 @@ describe('R1 §5 — per-provider outcome observation', () => {
 describe('EM-OPS-003 §2/§3 — no unverified yield credits; isolation invariants', () => {
   it('the paper accounting state can never credit passive yield (zero-capital, unverified sources)', () => {
     const state = freshState();
-    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     closeMaturePaperPositions(state, NOW + DEFAULT_FUNDING_MATURITY_MS);
     expect(state.accounting.passiveYieldPnl).toBe(0);
     expect(state.accounting.yields.hlp.capitalUsd).toBe(0);
@@ -727,7 +824,7 @@ describe('EM-OPS-003 §2/§3 — no unverified yield credits; isolation invarian
 
   it('the paper summary is a pure projection of the reused accounting', () => {
     const state = freshState();
-    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, { fillsEnabled: true });
+    ingestPerpFundingSignal(state, eligibleSignal({ vooiExecution: validEvidence() }), NOW, fillOpts());
     const s = paperSummary(state);
     expect(s.totals.fills).toBe(1);
     expect(s.accounting.openFundingPositions).toBe(1);

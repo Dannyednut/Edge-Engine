@@ -6,10 +6,13 @@ simulate fills, what may not, how decisions are recorded, how the service is
 launched and isolated, and the exact economic semantics of the inputs
 (including the assumptions that remain UNRESOLVED).
 
-> **R1 status: the service runs in OBSERVATION MODE — no simulated fills.**
-> Fills stay disabled (`PAPER_FILLS_ENABLED` unset) until the corrected fill
-> criteria and the economics semantics below are reviewed by the Supervisor.
-> Every signal is still recorded as a decision event with its reason.
+> **Status (R2): the service runs in OBSERVATION MODE — no simulated fills.**
+> Fills are HARD-DISABLED by the bridge's `PAPER_FILLS_AUTHORIZED` constant
+> (a reviewed code change — deliberately NOT an environment variable; an
+> inherited `PAPER_FILLS_ENABLED=1` cannot arm fills and is scrubbed from the
+> environment as defense in depth). Fills stay disabled until the Principal
+> explicitly authorizes them. Every signal is still recorded as a decision
+> event with its reason.
 
 ## 1. Strategy allowlist and exclusions
 
@@ -55,8 +58,11 @@ concrete reason:
    is a NECESSARY pre-filter (≥ $1M per leg, ≥200× the $5k notional), never
    order-book depth.
 7. **Venue membership** — cheap necessary pre-filter.
-8. **Fill-mode flag** — even a fully-evidenced signal is unfilled
-   (`fills_disabled: … observation-only …`) unless `PAPER_FILLS_ENABLED=1`.
+8. **Fill authorization (R2 §3)** — even a fully-evidenced signal is unfilled
+   (`fills_disabled: … observation-only …`) unless BOTH the hard-coded
+   `PAPER_FILLS_AUTHORIZED` constant AND the per-call `fillsEnabled` flag are
+   true. The constant is `false`; no caller-controlled environment variable
+   can arm fills.
 
 Because the existing `PerpFundingAlert` payload carries none of the §6
 evidence fields, **every real signal is observation/unfilled today** — per
@@ -185,14 +191,17 @@ research collection:
   dedicated launcher as part of its own invocation and cannot be supplied
   through the environment. Supervisor recovery refuses paper-ops outright
   (its own general-profile gate).
-- The launcher sanitizes its environment (signer keys, the VOOI
-  order-placement token, `AUTO_EXECUTE`, `DRY_RUN`,
-  `EDGE_EXECUTION_AUTH`, plus a `*PRIVATE_KEY*|*PRIVKEY*|*MNEMONIC*` sweep).
-- **Secret rehydration closed (R1 §2):** `loadConfig` rehydrates missing
-  variables from the repository `.env` — including the order token the
-  launcher stripped. `preparePaperRuntime` re-scrubs the live-execution
-  variables from `process.env` immediately after config loading, and the
-  runner constructs its VOOI client WITHOUT any token
+- The launcher sanitizes its environment (signer keys, the Polymarket wallet
+  key, the VOOI order-placement token, `AUTO_EXECUTE`, `DRY_RUN`,
+  `EDGE_EXECUTION_AUTH`, the inert `PAPER_FILLS_ENABLED` switch, plus a
+  `*PRIVATE_KEY*|*PRIVKEY*|*MNEMONIC*` sweep).
+- **Secret rehydration closed (R1 §2 / R2 §4):** `loadConfig` rehydrates
+  missing variables from the repository `.env` — including the order token
+  and the Polymarket wallet key the launcher stripped. `preparePaperRuntime`
+  re-scrubs the live-execution variables from `process.env` immediately after
+  config loading AND strips the unused `cfg.apis.polymarket.walletPrivateKey`
+  from the returned config object, and the runner constructs its VOOI client
+  WITHOUT any token
   (`new VooiClient({})` — the public scan endpoint needs one none;
   `cfg.apis.vooi` is never read). The Sharpe API key is a read-only
   market-data credential on a GET-only, census-audited transport and is
@@ -216,13 +225,17 @@ Crash behavior:
 | after event creation, before persistence | nothing durable; the signal re-ingests (its event ID was never checkpointed) — no loss, no duplicate accounting |
 | after outbox append, before snapshot | events are durable; the next tick (or restart) replays them into the stale checkpoint via `recoverFromLedger` — no lost events, no double-applied mutations |
 | after snapshot update | checkpoint authoritative; replay skips every checkpointed event |
-| during position closure | close events appended first; recovery reconciles the replayed close against the recorded P&L — a mismatch FAILS CLOSED (abort, never silently accepted) |
+| during position closure | close events appended first; recovery replays each close for EXACTLY its referenced position (R2 §1 — never other mature positions as a side effect) and reconciles it against its own recorded P&L, maturity and close reason — a mismatch FAILS CLOSED (abort, never silently accepted) |
 
 Replay re-applies the SAME reused accounting deterministically: `entryRef`
 carries every open parameter, the reversal flag is recomputed from the asset
 hash, opportunity-capture history is restored, and each replayed close's P&L
 must equal the recorded `exitRef.pnlUsd` (within 1e-9) or the process aborts
-fail-closed. A torn trailing ledger line (crash mid-append) is skipped; its
+fail-closed. Because a close replay closes exactly its own position, a close
+event lost from a torn append leaves its position OPEN — the live close loop
+regenerates a durable close event for it (regression-tested with two
+simultaneously mature positions and only the first close line in the
+ledger). A torn trailing ledger line (crash mid-append) is skipped; its
 signal re-ingests naturally and re-appends a complete event.
 
 ## 8. Runbook
@@ -245,5 +258,7 @@ cat data/paper/state-v1.json | head -40
 
 Env knobs (configuration only, never authorization): `PAPER_SCAN_INTERVAL_MS`
 (default 60000, min 15000), `PAPER_STATE_PATH`, `PAPER_LEDGER_PATH`,
-`PAPER_TICKS` (N-tick run; `PAPER_TICKS=1` = smoke),
-`PAPER_FILLS_ENABLED` (literal `1` enables fills; absent = observation-only).
+`PAPER_TICKS` (N-tick run; `PAPER_TICKS=1` = smoke). There is deliberately NO
+fills knob (R2 §3): fills are hard-disabled by the bridge's
+`PAPER_FILLS_AUTHORIZED` constant until the Principal explicitly authorizes;
+`PAPER_FILLS_ENABLED` in the environment has no effect and is scrubbed.

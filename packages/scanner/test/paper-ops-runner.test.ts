@@ -18,7 +18,7 @@ import {
   createPaperOpsState,
   observeProviders,
   recoverFromLedger,
-  parseFillsEnabled,
+  PAPER_FILLS_AUTHORIZED,
 } from '../src/lib/paper-ops-bridge.js';
 import type { PerpFundingSignal } from '../src/lib/paper-ops-bridge.js';
 import { PerpFundingStrategy } from '../src/strategies/perp-funding.js';
@@ -74,7 +74,7 @@ interface MemIo extends TickIo {
   failSave: boolean;
 }
 
-function memIo(opts: { fillsEnabled?: boolean } = {}): MemIo {
+function memIo(opts: { fillsEnabled?: boolean; fillsAuthorizedOverrideForTests?: boolean } = {}): MemIo {
   const io: MemIo = {
     state: null,
     ledger: [],
@@ -101,8 +101,14 @@ function memIo(opts: { fillsEnabled?: boolean } = {}): MemIo {
     recordSourceResult(sourceId, r) { io.sourceResults.push({ sourceId, ok: r.ok, error: r.error }); },
     log() { /* quiet */ },
     fillsEnabled: opts.fillsEnabled ?? false,
+    fillsAuthorizedOverrideForTests: opts.fillsAuthorizedOverrideForTests,
   };
   return io;
+}
+
+/** Test-only fill authorization for crash/protocol exercises (deployed io never sets this). */
+function memIoWithTestFills(): MemIo {
+  return memIo({ fillsEnabled: true, fillsAuthorizedOverrideForTests: true });
 }
 
 function memHandle(
@@ -190,21 +196,21 @@ describe('R1 §5 — provider health reflects ACTUAL Sharpe/VOOI outcomes, separ
 
 describe('R1 §3 — crash-consistent persistence protocol (crash injection at every boundary)', () => {
   it('the outbox append is written BEFORE the snapshot checkpoint (protocol order)', async () => {
-    const io = memIo({ fillsEnabled: true });
+    const io = memIoWithTestFills();
     await tickOnce(fillableHandle(), io, NOW);
     expect(io.ops).toEqual(['append', 'save']);
   });
 
   it('CRASH after event creation but before persistence → nothing durable; restart re-ingests with no dup and no loss', async () => {
     // Tick 1 crashes at the outbox append.
-    const io1 = memIo({ fillsEnabled: true });
+    const io1 = memIoWithTestFills();
     io1.failAppend = true;
     const r1 = await tickOnce(fillableHandle(), io1, NOW);
     expect(r1.ok).toBe(false);
     expect(io1.ledger.length).toBe(0);
     expect(io1.state).toBeNull();
     // "Restart": fresh io, empty ledger — the signal re-ingests naturally.
-    const io2 = memIo({ fillsEnabled: true });
+    const io2 = memIoWithTestFills();
     const r2 = await tickOnce(fillableHandle(), io2, NOW);
     expect(r2.ok).toBe(true);
     expect(io2.ledger.length).toBe(1);
@@ -215,14 +221,14 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
 
   it('CRASH after outbox append but before snapshot → recovery replays the durable events (no loss, no double accounting)', async () => {
     // Tick 1 crashes at the snapshot save (events already durable).
-    const io1 = memIo({ fillsEnabled: true });
+    const io1 = memIoWithTestFills();
     io1.failSave = true;
     const r1 = await tickOnce(fillableHandle(), io1, NOW);
     expect(r1.ok).toBe(false);
     expect(io1.ledger.length).toBe(1); // durable outbox survived
     expect(io1.state).toBeNull(); // checkpoint never written
     // "Restart": the next tick loads the stale checkpoint (none) and replays.
-    const io2 = memIo({ fillsEnabled: true });
+    const io2 = memIoWithTestFills();
     io2.ledger = io1.ledger; // durable ledger persisted across the crash
     await tickOnce(fillableHandle(), io2, NOW + 1000);
     // Recovery replayed the open exactly once; the same signal is then deduped.
@@ -234,11 +240,11 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
   });
 
   it('CRASH after snapshot update → restart replays nothing (checkpoint authoritative); same signal deduped', async () => {
-    const io1 = memIo({ fillsEnabled: true });
+    const io1 = memIoWithTestFills();
     await tickOnce(fillableHandle(), io1, NOW);
     expect(io1.state?.accounting.openFundingPositions.length).toBe(1);
     // "Restart": checkpoint + durable ledger are both intact.
-    const io2 = memIo({ fillsEnabled: true });
+    const io2 = memIoWithTestFills();
     io2.state = io1.state;
     io2.ledger = io1.ledger;
     await tickOnce(fillableHandle(), io2, NOW + 2000);
@@ -250,10 +256,10 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
 
   it('CRASH during position closure (close events appended, snapshot lost) → recovery reconciles the close with identical P&L', async () => {
     // Tick 1: fill at NOW (both writes succeed).
-    const io1 = memIo({ fillsEnabled: true });
+    const io1 = memIoWithTestFills();
     await tickOnce(fillableHandle(), io1, NOW);
     // Tick 2 (at maturity): close events appended, then the save crashes.
-    const io2 = memIo({ fillsEnabled: true });
+    const io2 = memIoWithTestFills();
     io2.state = io1.state;
     io2.ledger = io1.ledger;
     io2.failSave = true;
@@ -263,7 +269,7 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
     expect(closeEvents.length).toBe(1); // durable outbox survived
     expect(io2.state!.accounting.openFundingPositions.length).toBe(1); // checkpoint still has it open
     // "Restart" tick 3: recovery replays the close; recorded P&L reconciles.
-    const io3 = memIo({ fillsEnabled: true });
+    const io3 = memIoWithTestFills();
     io3.ledger = io2.ledger;
     await tickOnce(fillableHandle(), io3, NOW + 24 * 3_600_000 + 1000);
     expect(io3.state?.accounting.openFundingPositions.length).toBe(0);
@@ -276,15 +282,15 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
   });
 
   it('recovery runs before scanning on EVERY tick (stale checkpoint + durable ledger tail is replayed first)', async () => {
-    const io = memIo({ fillsEnabled: true });
+    const io = memIoWithTestFills();
     // Pre-seed a durable open event that the checkpoint does NOT know about.
     const seeded = createPaperOpsState();
     void seeded;
-    const io0 = memIo({ fillsEnabled: true });
+    const io0 = memIoWithTestFills();
     await tickOnce(fillableHandle(), io0, NOW);
     const durableLedger = io0.ledger;
     // New io with an EMPTY checkpoint but the durable ledger present.
-    const ioRecovery = memIo({ fillsEnabled: true });
+    const ioRecovery = memIoWithTestFills();
     ioRecovery.ledger = durableLedger;
     const probeHandle = memHandle(async () => {
       // By the time the scan runs, recovery has already applied the ledger.
@@ -297,7 +303,7 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
   });
 });
 
-describe('R1 fill mode at the tick level', () => {
+describe('R2 fill posture at the tick level', () => {
   it('observation mode (default): a fillable signal is recorded as unfilled with the explicit reason', async () => {
     const io = memIo(); // fillsEnabled defaults to false
     await tickOnce(fillableHandle(), io, NOW);
@@ -307,17 +313,24 @@ describe('R1 fill mode at the tick level', () => {
     expect(io.state?.accounting.openFundingPositions.length).toBe(0);
   });
 
-  it('parseFillsEnabled only honors the literal "1" (fail-closed)', () => {
-    expect(parseFillsEnabled(undefined)).toBe(false);
-    expect(parseFillsEnabled('1')).toBe(true);
-    expect(parseFillsEnabled('true')).toBe(false);
-    expect(parseFillsEnabled('0')).toBe(false);
+  it('R2 REGRESSION: an ARMED io (fillsEnabled=true, as an inherited env switch would produce) CANNOT fill — the bridge constant blocks it', async () => {
+    const io = memIo({ fillsEnabled: true }); // no test override — like any caller-controlled switch
+    await tickOnce(fillableHandle(), io, NOW);
+    expect(io.ledger.length).toBe(1);
+    expect(io.ledger[0].fillStatus).toBe('unfilled');
+    expect(io.ledger[0].reason).toContain('fills_disabled');
+    expect(io.state?.accounting.openFundingPositions.length).toBe(0);
+    expect(io.state?.totals.fills).toBe(0);
+  });
+
+  it('the deployed posture is the hard-coded constant (no env knob exists)', () => {
+    expect(PAPER_FILLS_AUTHORIZED).toBe(false);
   });
 
   it('duplicate ingestion after restart in fills-enabled mode stays idempotent (no double accounting)', async () => {
-    const io1 = memIo({ fillsEnabled: true });
+    const io1 = memIoWithTestFills();
     await tickOnce(fillableHandle(), io1, NOW);
-    const io2 = memIo({ fillsEnabled: true });
+    const io2 = memIoWithTestFills();
     io2.state = io1.state;
     io2.ledger = io1.ledger;
     await tickOnce(fillableHandle(), io2, NOW + 1000);
@@ -326,5 +339,66 @@ describe('R1 fill mode at the tick level', () => {
     // And the durable ledger contains exactly one open event.
     expect(io2.ledger.filter((e) => e.decisionKind === 'funding_open').length).toBe(1);
     void recoverFromLedger; // (imported for the type-level linkage; covered above)
+  });
+});
+
+describe('R2 §2 — provider outcomes reset before every scan', () => {
+  /** Sharpe rows the real strategy consumes. */
+  const sharpeResp = {
+    data: [{ coin: 'BTC', longExchange: 'pacifica', shortExchange: 'hyperliquid', netApr: 0.12, grossApr: 0.15, longOiUsd: 5_000_000, shortOiUsd: 4_000_000 }],
+    meta: { asOf: NOW - 60_000 },
+  };
+
+  it('REGRESSION: tick 1 ok/ok, tick 2 Sharpe fails BEFORE VOOI → tick 2 records sharpe failed AND vooi not reached (no stale ok)', async () => {
+    let sharpeCalls = 0;
+    const observed = observeProviders(
+      { crossExchangeFunding: async () => {
+        sharpeCalls++;
+        if (sharpeCalls >= 2) throw new Error('sharpe down on tick 2');
+        return sharpeResp;
+      } },
+      { scanArbitrage: async () => ({ items: [], total: 0 }) },
+    );
+    const strategy = new PerpFundingStrategy(observed.sharpe, observed.vooi, { minSpreadApr: 0.08, longVenues: [], shortVenues: [], useVooiExecutor: false, vooiVenueSet: [] });
+    const handle: PaperStrategyHandle = { scan: () => strategy.scan(), outcomes: observed.outcomes };
+    const io = memIo();
+
+    // Tick 1: both providers succeed → both recorded ok:true.
+    const r1 = await tickOnce(handle, io, NOW);
+    expect(r1.ok).toBe(true);
+    expect(io.sourceResults.filter((s) => s.sourceId === 'sharpe').at(-1)?.ok).toBe(true);
+    expect(io.sourceResults.filter((s) => s.sourceId === 'vooi').at(-1)?.ok).toBe(true);
+
+    // Tick 2: Sharpe fails before VOOI is reached. Without the per-tick
+    // reset, VOOI would keep tick 1's ok and be recorded healthy.
+    const r2 = await tickOnce(handle, io, NOW + 60_000);
+    expect(r2.ok).toBe(false);
+    const sharpe2 = io.sourceResults.filter((s) => s.sourceId === 'sharpe').at(-1);
+    const vooi2 = io.sourceResults.filter((s) => s.sourceId === 'vooi').at(-1);
+    expect(sharpe2?.ok).toBe(false);
+    expect(sharpe2?.error).toContain('sharpe call failed');
+    expect(vooi2?.ok).toBe(false);
+    expect(vooi2?.error).toContain('not reached');
+    expect(io.workCycles.at(-1)?.ok).toBe(false);
+  });
+
+  it('a succeeding tick after a failing tick records fresh ok outcomes (reset works in both directions)', async () => {
+    let sharpeCalls = 0;
+    const observed = observeProviders(
+      { crossExchangeFunding: async () => {
+        sharpeCalls++;
+        if (sharpeCalls === 1) throw new Error('sharpe down on tick 1');
+        return sharpeResp;
+      } },
+      { scanArbitrage: async () => ({ items: [], total: 0 }) },
+    );
+    const strategy = new PerpFundingStrategy(observed.sharpe, observed.vooi, { minSpreadApr: 0.08, longVenues: [], shortVenues: [], useVooiExecutor: false, vooiVenueSet: [] });
+    const handle: PaperStrategyHandle = { scan: () => strategy.scan(), outcomes: observed.outcomes };
+    const io = memIo();
+    await tickOnce(handle, io, NOW); // tick 1 fails at Sharpe
+    const r2 = await tickOnce(handle, io, NOW + 60_000); // tick 2 succeeds
+    expect(r2.ok).toBe(true);
+    expect(io.sourceResults.filter((s) => s.sourceId === 'sharpe').at(-1)?.ok).toBe(true);
+    expect(io.sourceResults.filter((s) => s.sourceId === 'vooi').at(-1)?.ok).toBe(true);
   });
 });

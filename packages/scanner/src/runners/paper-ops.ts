@@ -23,23 +23,30 @@
  *     (venue-list membership) alone never fills; aggregate open interest
  *     is never treated as order-book depth. The strategy does not emit
  *     such evidence today, so every real signal is observation/unfilled
- *     with the concrete reason. Additionally `PAPER_FILLS_ENABLED`
- *     defaults to OFF (fail-closed parse) — the service runs
- *     observation-only until re-review.
+ *     with the concrete reason.
+ *   - FILL POSTURE (R2 §3): fills are HARD-DISABLED by the bridge's
+ *     `PAPER_FILLS_AUTHORIZED` constant — a reviewed code change, NOT a
+ *     caller-controlled environment variable. No env switch (and no
+ *     inherited `PAPER_FILLS_ENABLED=1`) can arm fills; the service runs
+ *     observation-only until the Principal explicitly authorizes.
  *   - PROVIDER HEALTH (R1 §5): Sharpe and VOOI call outcomes are observed
- *     separately (bridge observeProviders wrappers) and recorded as
- *     separate data-source results — a successful tick never implies
- *     every provider succeeded.
+ *     separately (bridge observeProviders wrappers), RESET before every
+ *     scan (R2 §2 — a stale ok from a previous tick can never mask an
+ *     unreached provider), and recorded as separate data-source results —
+ *     a successful tick never implies every provider succeeded.
  *   - PERSISTENCE (R1 §3): crash-consistent append-first protocol. Decision
  *     events are APPENDED to the ledger first (durable outbox), then the
  *     accounting snapshot is saved (atomic checkpoint). On start (and
  *     before every tick) the durable ledger is replayed into a stale
  *     checkpoint: funding_open events re-open deterministically (entryRef
- *     params + asset-hash reversal), funding_close events are reconciled
- *     against the recorded P&L (fail-closed mismatch abort), and events
- *     already in the snapshot's processedEventIds are skipped — no lost
- *     events, no double-applied accounting. Torn trailing lines (crash
- *     mid-append) are skipped and their signals re-ingest naturally.
+ *     params + asset-hash reversal), funding_close events close EXACTLY
+ *     their referenced position (R2 §1 — replay never closes unrelated
+ *     mature positions, so a close event lost from a torn append stays
+ *     regenerable) and are reconciled against the recorded P&L and
+ *     metadata (fail-closed mismatch abort); events already in the
+ *     snapshot's processedEventIds are skipped — no lost events, no
+ *     double-applied accounting. Torn trailing lines (crash mid-append)
+ *     are skipped and their signals re-ingest naturally.
  *   - ISOLATION (R1 §2): no order-placement, signing, wallet or on-chain
  *     code; the strategy receives a read-only VOOI adapter (bridge) whose
  *     only own property is `scanArbitrage`. The VOOI client is constructed
@@ -63,8 +70,11 @@
  *   PAPER_LEDGER_PATH       default <repo>/data/paper/decisions-v1.jsonl
  *   PAPER_TICKS             run N ticks then exit (default: run forever;
  *                           PAPER_TICKS=1 is the smoke/single-tick mode)
- *   PAPER_FILLS_ENABLED     literal '1' enables fills; ABSENT/anything
- *                           else = observation-only (R1 default)
+ *
+ *   NOTE: there is deliberately NO fills env knob (R2 §3). Fills are
+ *   hard-disabled by the bridge's PAPER_FILLS_AUTHORIZED constant until the
+ *   Principal explicitly authorizes; an inherited PAPER_FILLS_ENABLED=1 has
+ *   no effect (and is scrubbed from the environment as defense in depth).
  */
 
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -91,7 +101,7 @@ import {
   createVooiReadAdapter,
   observeProviders,
   recoverFromLedger,
-  parseFillsEnabled,
+  PAPER_FILLS_AUTHORIZED,
   scrubLiveExecutionEnv,
   paperSummary,
 } from '../lib/paper-ops-bridge.js';
@@ -119,21 +129,30 @@ export const MAX_TICKS = (() => {
   return n;
 })();
 
-// ─── Runtime preparation (R1 §2: no secret rehydration) ───────────────
+// ─── Runtime preparation (R1 §2 / R2 §4: no secret rehydration) ───────
 /**
  * loadConfig rehydrates MISSING variables from `<repoRoot>/.env` — including
  * the VOOI order-placement token and signer keys the launcher stripped.
  * Immediately after loading, the live-execution variables are scrubbed from
- * `process.env`, so the paper runtime carries no order token and no signer
- * capability regardless of `.env` contents. The Sharpe API key (a read-only
- * market-data credential consumed by the GET-only, census-audited
- * SharpeClient transport) remains; the VOOI client is constructed WITHOUT
- * any token (see main()).
+ * `process.env`, and the returned config object is stripped of the unused
+ * wallet private key (R2 §4: `cfg.apis.polymarket.walletPrivateKey` is
+ * rehydrated by the loader but the paper runtime needs no Polymarket
+ * wallet), so no signer capability survives in the env OR the config object.
+ * The Sharpe API key (a read-only market-data credential consumed by the
+ * GET-only, census-audited SharpeClient transport) remains; the VOOI client
+ * is constructed WITHOUT any token (see main()).
  */
 export function preparePaperRuntime(repoRoot: string): AppConfig {
   const cfg = loadConfig(repoRoot);
   const removed = scrubLiveExecutionEnv(process.env as Record<string, string | undefined>);
-  console.log(`[paper-ops] runtime env scrubbed after config load: ${removed.length} live-execution variable(s) removed${removed.length > 0 ? ` (${removed.join(', ')})` : ''}`);
+  // R2 §4: the loader rehydrates the Polymarket wallet key into the returned
+  // config object; the paper runtime needs no Polymarket wallet — strip it
+  // so no signer capability survives in the env OR the config object.
+  if (cfg.apis.polymarket && cfg.apis.polymarket.walletPrivateKey !== undefined) {
+    cfg.apis.polymarket.walletPrivateKey = undefined;
+    removed.push('POLYMARKET_WALLET_PK(config)');
+  }
+  console.log(`[paper-ops] runtime env scrubbed after config load: ${removed.length} live-execution item(s) removed${removed.length > 0 ? ` (${removed.join(', ')})` : ''}`);
   return cfg;
 }
 
@@ -220,8 +239,19 @@ export interface TickIo {
   recordWorkCycle(result: { ok: boolean; error?: string; ts?: string }): void;
   recordSourceResult(sourceId: 'sharpe' | 'vooi', result: { ok: boolean; error?: string; ts?: string }): void;
   log(line: string): void;
-  /** Observation-mode flag (R1): fills disabled unless explicitly '1'. */
+  /**
+   * Fill-posture flag the io layer carries (R2 §3): the REAL io derives it
+   * from the bridge's PAPER_FILLS_AUTHORIZED constant — never from the
+   * environment. Even a true value cannot arm fills while the bridge
+   * constant is false (defense in depth: the ingest gate requires BOTH).
+   */
   fillsEnabled: boolean;
+  /**
+   * TEST-ONLY fill authorization for tick-level crash/recovery exercises —
+   * the deployed io NEVER sets it (source-scanned), so the service posture
+   * stays observation-only while the protocol tests can still drive fills.
+   */
+  fillsAuthorizedOverrideForTests?: boolean;
 }
 
 /** Record the ACTUAL per-provider outcomes — never inferred from tick success (R1 §5). */
@@ -240,8 +270,9 @@ function recordProviderOutcomes(io: TickIo, outcomes: ProviderOutcomes, ts: stri
  * One service tick. Persistence protocol (R1 §3, append-first):
  *   1. load checkpoint → replay durable ledger into it (idempotent; save if
  *      anything was replayed — closing the crash gap immediately);
- *   2. scan (per-provider outcomes observed);
- *   3. ingest signals (fills disabled unless io.fillsEnabled);
+ *   2. reset provider outcomes → scan (per-provider outcomes observed);
+ *   3. ingest signals (fills hard-disabled — bridge PAPER_FILLS_AUTHORIZED,
+ *      R2 §3);
  *   4. close mature positions;
  *   5. APPEND decision events to the ledger (durable outbox — FIRST write);
  *   6. SAVE the snapshot checkpoint (SECOND write).
@@ -262,6 +293,10 @@ export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: num
   const ts = new Date(now).toISOString();
 
   // 2. Scan the eligible strategy (read-only market data, existing providers).
+  // R2 §2: reset BOTH outcome fields before every scan — a previous tick's
+  // ok can never mask an unreached provider on this tick.
+  handle.outcomes.sharpe = 'skipped';
+  handle.outcomes.vooi = 'skipped';
   let alerts: PerpFundingAlert[];
   try {
     alerts = await handle.scan();
@@ -280,9 +315,17 @@ export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: num
 
   // 4. Ingest every signal — fills, unfilled and rejected all produce
   //    decision events with provenance and reasons (idempotent per signal).
+  //    The fill path requires the bridge's PAPER_FILLS_AUTHORIZED constant
+  //    AND io.fillsEnabled; the test-only override exists so the crash/
+  //    recovery protocol tests can drive fills — the deployed io never sets
+  //    it (R2 §3).
   const events: PaperDecisionEvent[] = [];
+  const ingestOpts = {
+    fillsEnabled: io.fillsEnabled,
+    ...(io.fillsAuthorizedOverrideForTests === true ? { authorizeOverrideForTests: true as const } : {}),
+  };
   for (const a of alerts) {
-    const r = ingestStrategySignal(state, 'perp_funding', a, now, { fillsEnabled: io.fillsEnabled });
+    const r = ingestStrategySignal(state, 'perp_funding', a, now, ingestOpts);
     events.push(r.event);
     state.accounting = r.state.accounting;
     state.processedEventIds = r.state.processedEventIds;
@@ -323,7 +366,7 @@ export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: num
     `dup=${s.totals.duplicates} open=${s.accounting.openFundingPositions} ` +
     `pnl.arb=$${s.accounting.pnl.arb.toFixed(2)} pnl.funding=$${s.accounting.pnl.funding.toFixed(2)} ` +
     `fees=$${s.accounting.fees.toFixed(2)} totalPnl=$${s.accounting.pnl.total.toFixed(2)} ` +
-    `mode=${io.fillsEnabled ? 'fills-enabled' : 'observation-only'} | ledger events=${events.length}`,
+    `mode=${io.fillsEnabled && PAPER_FILLS_AUTHORIZED ? 'fills-enabled' : 'observation-only'} | ledger events=${events.length}`,
   );
   return { ok: true };
 }
@@ -333,8 +376,8 @@ async function main() {
   console.log('═══════════════════════════════════════════════════');
   console.log('  Paper Operations service (EM-OPS-003) — PAPER ONLY');
   console.log('═══════════════════════════════════════════════════');
-  console.log(`  Strategy set:    perp_funding (reused implementation; observation-only unless fills enabled)`);
-  console.log(`  Fill mode:       ${parseFillsEnabled(process.env.PAPER_FILLS_ENABLED) ? 'FILLS ENABLED' : 'observation-only (R1 default; no simulated fills)'}`);
+  console.log(`  Strategy set:    perp_funding (reused implementation; observation-only unless fills authorized)`);
+  console.log(`  Fill mode:       ${PAPER_FILLS_AUTHORIZED ? 'FILLS ENABLED' : 'observation-only (hard-disabled until Principal authorization; no env switch can arm fills)'}`);
   console.log(`  Tick interval:   ${SCAN_INTERVAL_MS}ms${MAX_TICKS > 0 ? ` (max ${MAX_TICKS} ticks)` : ''}`);
   console.log(`  State:           ${STATE_PATH}`);
   console.log(`  Ledger:          ${LEDGER_PATH}`);
@@ -366,7 +409,10 @@ async function main() {
     recordWorkCycle: (r) => recordWorkCycle('paper-ops', r),
     recordSourceResult: (sourceId, r) => recordSourceResult('paper-ops', sourceId, r),
     log: (line) => console.log(line),
-    fillsEnabled: parseFillsEnabled(process.env.PAPER_FILLS_ENABLED),
+    // R2 §3: derived from the hard-coded bridge constant — NEVER from the
+    // environment. (Even a true value stays inert while the constant is
+    // false: the ingest gate requires both.)
+    fillsEnabled: PAPER_FILLS_AUTHORIZED,
   };
 
   for (let i = 0; MAX_TICKS === 0 || i < MAX_TICKS; i++) {
