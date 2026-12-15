@@ -124,9 +124,18 @@ export class PerpFundingStrategy implements Strategy {
   readonly id = 'perp_funding';
   readonly landscape = 'F_perps_funding' as const;
 
+  /**
+   * EM-OPS-003 §3: the strategy receives READ-ONLY client slices only —
+   * the two methods it actually consumes. A full `VooiClient` carries live
+   * order-placement methods (`placeArbitrageOrder`, `cancelArbitrageOrder`,
+   * `createBot`); narrowing the declared type to `Pick<…>` makes those
+   * paths structurally unreachable from this strategy (and therefore from
+   * the paper operations that drive it). A full client remains assignable
+   * to a `Pick` slice, so all-runner's wiring is unchanged.
+   */
   constructor(
-    private sharpe: SharpeClient,
-    private vooi: VooiClient,
+    private sharpe: Pick<SharpeClient, 'crossExchangeFunding'>,
+    private vooi: Pick<VooiClient, 'scanArbitrage'>,
     private params: PerpFundingParams,
   ) {}
 
