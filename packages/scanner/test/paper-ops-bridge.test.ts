@@ -909,6 +909,128 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(state.accounting.fundingPnl).not.toBe(0);
   });
 
+  it('R5 §1a REGRESSION: the canonical close with ONLY the top-level reason altered FAILS CLOSED — the exact match covers ev.reason', () => {
+    const state = freshState();
+    const events = fillOnce(state);
+    const canonicalEvent = events[1];
+    delete state.processedEventIds[canonicalEvent.eventId]; // evict the dedup ID
+    const before = { totals: { ...state.totals }, pnl: state.accounting.fundingPnl };
+    // Canonical ID, ts and exitRef all unchanged — only `reason` differs.
+    const reasonOnly = { ...canonicalEvent, reason: 'tampered_reason' };
+    expect(() => recoverFromLedger(state, [reasonOnly])).toThrow(/does not match the canonical close record/);
+    expect(state.processedEventIds[canonicalEvent.eventId]).toBeUndefined();
+    expect(state.totals).toEqual(before.totals);
+    expect(state.accounting.fundingPnl).toBe(before.pnl);
+    expect(state.accounting.openFundingPositions.length).toBe(0);
+  });
+
+  it('R5 §1b REGRESSION: an open-position close replay with missing maturity/reason metadata FAILS CLOSED — the record is created complete or not at all', () => {
+    const events = fillOnce(freshState());
+    const [openEvent, closeEvent] = events;
+    const exit = closeEvent.exitRef as { pnlUsd: number; isMature: boolean; closeReason: string; holdHours: number };
+    const build = (over: Record<string, unknown>, reason = closeEvent.reason) => ({
+      ...closeEvent,
+      reason,
+      exitRef: { pnlUsd: exit.pnlUsd, isMature: exit.isMature, closeReason: exit.closeReason, holdHours: exit.holdHours, ...over },
+    });
+    const replay = (ev: Record<string, unknown>) => {
+      // Checkpoint with the position OPEN and the close not yet processed.
+      const ckpt = freshState();
+      recoverFromLedger(ckpt, [openEvent]);
+      const totalsBefore = { ...ckpt.totals };
+      expect(() => recoverFromLedger(ckpt, [ev as never])).toThrow();
+      // Unprocessed, position still open, accounting/totals untouched.
+      expect(ckpt.processedEventIds[closeEvent.eventId]).toBeUndefined();
+      expect(ckpt.accounting.openFundingPositions.length).toBe(1);
+      expect(ckpt.totals.fundingClosed).toBe(0);
+      expect(ckpt.totals).toEqual(totalsBefore);
+      expect(ckpt.closedCloses[closeEvent.positionId as string]).toBeUndefined();
+    };
+    replay(build({ isMature: undefined })); // maturity metadata missing
+    replay(build({ closeReason: undefined })); // close-reason metadata missing
+    replay(build({ holdHours: undefined })); // hold-time metadata missing
+    replay(build({}, 'tampered_reason')); // top-level reason disagrees with exitRef
+  });
+
+  it('R5 §1c REGRESSION: a replayed close with FORGED holdHours FAILS CLOSED — hold time is derived from the open position and close ts', () => {
+    const events = fillOnce(freshState());
+    const [openEvent, closeEvent] = events;
+    const exit = closeEvent.exitRef as { pnlUsd: number; isMature: boolean; closeReason: string; holdHours: number };
+    const forged = {
+      ...closeEvent,
+      exitRef: { ...exit, holdHours: exit.holdHours + 5 },
+    };
+    const ckpt = freshState();
+    recoverFromLedger(ckpt, [openEvent]);
+    const totalsBefore = { ...ckpt.totals };
+    expect(() => recoverFromLedger(ckpt, [forged])).toThrow(/hold-hours mismatch/);
+    expect(ckpt.processedEventIds[closeEvent.eventId]).toBeUndefined();
+    expect(ckpt.accounting.openFundingPositions.length).toBe(1);
+    expect(ckpt.totals).toEqual(totalsBefore);
+    expect(ckpt.closedCloses[closeEvent.positionId as string]).toBeUndefined();
+    // The derived value the live loop recorded replays cleanly (idempotent
+    // canonical path still works with the complete, consistent metadata).
+    const ckpt2 = freshState();
+    recoverFromLedger(ckpt2, [openEvent]);
+    const ok = recoverFromLedger(ckpt2, [closeEvent]);
+    expect(ok.applied).toBe(1);
+    expect(ckpt2.accounting.openFundingPositions.length).toBe(0);
+    expect(ckpt2.closedCloses[closeEvent.positionId as string]?.holdHours).toBeCloseTo(exit.holdHours, 9);
+  });
+
+  it('R5 §2 REGRESSION: a duplicate-marker row in the uncheckpointed tail rebuilds signals+duplicates even though its ID is pre-existing', () => {
+    const fillSig = eligibleSignal({ vooiExecution: validEvidence() });
+    // Checkpoint: reflects ONLY the original fill (row 0), cursor = 1.
+    const ckpt = freshState();
+    const e1 = ingestPerpFundingSignal(ckpt, fillSig, NOW, fillOpts()).event;
+    ckpt.ledgerCursor = 1;
+    // Uninterrupted reference: tick 2 observes the SAME signal → the dup
+    // ingest increments signals+duplicates in memory and appends a
+    // duplicate-marker row (same eventId, later ts) — then the save crashes.
+    const ref = freshState();
+    ingestPerpFundingSignal(ref, fillSig, NOW, fillOpts());
+    const dup = ingestPerpFundingSignal(ref, fillSig, NOW + 1_000, fillOpts()).event;
+    expect(dup.eventId).toBe(e1.eventId);
+    expect(dup.decisionKind).toBe('signal_only');
+    expect(dup.reason).toContain('duplicate_signal');
+    const uninterruptedTotals = { ...ref.totals };
+    expect(uninterruptedTotals).toEqual({ signals: 2, fills: 1, unfilled: 0, rejected: 0, duplicates: 1, fundingClosed: 0 });
+    // Restart: the checkpoint predates the dup observation (signals=1).
+    const recovered = freshState();
+    recoverFromLedger(recovered, [e1]); // rebuild the checkpointed open
+    recovered.ledgerCursor = 1;
+    const report = recoverFromLedger(recovered, [e1, dup]);
+    // The dup row is beyond the cursor; its ID is pre-existing (the
+    // original fill) — the window rule rebuilds its counters anyway.
+    expect(report.applied).toBe(0);
+    expect(report.skippedDuplicates).toBe(1);
+    expect(recovered.totals).toEqual(uninterruptedTotals);
+    // Protocol-conformant second pass (the recovery save advanced the
+    // cursor): consumed nothing, counters stable — no repeated replay.
+    recovered.ledgerCursor = 2;
+    const report2 = recoverFromLedger(recovered, [e1, dup]);
+    expect(report2.applied).toBe(0);
+    expect(report2.skippedDuplicates).toBe(0);
+    expect(recovered.totals).toEqual(uninterruptedTotals);
+  });
+
+  it('R5 §2: the legacy full rescan (pre-cursor checkpoint, cursor < 0) keeps map-authoritative silence for checkpointed duplicate rows', () => {
+    // A pre-R4 checkpoint: the dedup map retains every ID (the duplicate
+    // observation shares the original's ID) and its totals ALREADY include
+    // the checkpointed duplicate — the map is the skip authority there.
+    const legacy = freshState();
+    const fillSig = eligibleSignal({ vooiExecution: validEvidence() });
+    const e1 = ingestPerpFundingSignal(legacy, fillSig, NOW, fillOpts()).event;
+    const dup = ingestPerpFundingSignal(legacy, fillSig, NOW + 1_000, fillOpts()).event;
+    const closes = closeMaturePaperPositions(legacy, NOW + DEFAULT_FUNDING_MATURITY_MS).events;
+    legacy.ledgerCursor = -1; // legacy sentinel: pre-cursor checkpoint
+    const before = { ...legacy.totals };
+    const report = recoverFromLedger(legacy, [e1, dup, ...closes]);
+    expect(report.applied).toBe(0);
+    expect(legacy.totals).toEqual(before); // nothing rebuilt, nothing applied
+    expect(legacy.accounting.openFundingPositions.length).toBe(0);
+  });
+
   it('R3 §2: full-ledger recovery rebuilds ALL operational totals to parity with the uninterrupted run; a second replay is a no-op', () => {
     const ref = freshState();
     // 1. a fill (signals++, fills++)
@@ -941,11 +1063,16 @@ describe('R1 §3 — crash-consistent recovery primitives (ledger replay)', () =
     expect(rec.accounting.fundingPnl).toBeCloseTo(ref.accounting.fundingPnl, 9);
     expect(rec.accounting.feesTotal).toBeCloseTo(ref.accounting.feesTotal, 9);
     expect(rec.accounting.openFundingPositions.length).toBe(0);
-    // R3 §2: a SECOND replay is a no-op — idempotent, totals unchanged.
+    // R3 §2/R5 §2: a SECOND replay is a no-op once the consumed boundary has
+    // been persisted — the runner saves the rebuilt totals and the advanced
+    // cursor atomically (recovery save, R5 §2), so the next pass consumes
+    // nothing. (Re-consuming a window WITHOUT advancing the cursor is a
+    // rollback and legitimately rebuilds the duplicate observation again.)
+    rec.ledgerCursor = ledger.length;
     const totalsAfterFirst = { ...rec.totals };
     const report2 = recoverFromLedger(rec, ledger);
     expect(report2.applied).toBe(0);
-    expect(report2.skippedDuplicates).toBe(5);
+    expect(report2.skippedDuplicates).toBe(0);
     expect(rec.totals).toEqual(totalsAfterFirst);
   });
 });

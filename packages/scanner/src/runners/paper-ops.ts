@@ -42,19 +42,27 @@
  *     durable `ledgerCursor` (R4 §2), so evicted dedup IDs can never
  *     resurrect an old row; the cursor advances atomically with each save
  *     and a crash before the save leaves it behind the ledger so the
- *     appended rows replay exactly once. funding_open events re-open
- *     deterministically (entryRef params + asset-hash reversal) but never
- *     reopen a position whose canonical close is durably recorded; funding_close
- *     events close EXACTLY their referenced position (R2 §1 — replay never
- *     closes unrelated mature positions, so a close event lost from a torn
- *     append stays regenerable) and are reconciled against the recorded
- *     P&L and metadata (fail-closed mismatch abort); an absent-position
+ *     appended rows replay exactly once — and the recovery result (cursor +
+ *     rebuilt totals, incl. duplicate-observation counters) is persisted
+ *     BEFORE the scan runs, so a failed scan can never re-replay a consumed
+ *     tail (R5 §2). funding_open events re-open deterministically (entryRef
+ *     params + asset-hash reversal) but never reopen a position whose
+ *     canonical close is durably recorded; funding_close events close
+ *     EXACTLY their referenced position (R2 §1 — replay never closes
+ *     unrelated mature positions, so a close event lost from a torn append
+ *     stays regenerable) and are reconciled against the COMPLETE recorded
+ *     metadata (fail-closed abort on P&L, maturity, close-reason,
+ *     top-level-reason or derived hold-hours mismatch — the canonical
+ *     record is created complete or not at all, R5 §1); an absent-position
  *     close fails closed unless the durable closedCloses record matches it
- *     EXACTLY (canonical eventId + ts + full realized exit, R4 §1);
- *     applied events rebuild the operational totals exactly once so
- *     recovered totals match the uninterrupted run (R3 §2). Events already
- *     in the snapshot's processedEventIds are skipped — no lost events, no
- *     double-applied accounting. Torn trailing lines (crash mid-append)
+ *     EXACTLY (canonical eventId + ts + full realized exit + agreeing
+ *     top-level reason, R4 §1/R5 §1); applied events rebuild the
+ *     operational totals exactly once so recovered totals match the
+ *     uninterrupted run (R3 §2, refined R5 §2 — duplicate-marker rows in
+ *     the uncheckpointed tail rebuild their counters even when their ID
+ *     pre-existed the pass). Events already in the snapshot's
+ *     processedEventIds are skipped — no lost events, no double-applied
+ *     accounting. Torn trailing lines (crash mid-append)
  *     are skipped, their signals re-ingest naturally, and the append path
  *     terminates any dangling torn line so later appends stay parseable
  *     (R4 §2).
@@ -198,15 +206,21 @@ function loadPaperOpsState(): PaperOpsState | null {
     if (!state.closedCloses || typeof state.closedCloses !== 'object' || Array.isArray(state.closedCloses)) {
       state.closedCloses = {};
     }
-    // R4 §2: the ledger cursor is likewise newer than the baseline. A
-    // missing cursor normalizes to 0 — a FULL rescan. That one-time legacy
-    // rescan is exact: every pre-R4 checkpoint's dedup map still retains all
-    // of its ledger's event IDs (the ledger is far below PROCESSED_EVENT_CAP
-    // and map/ledger are checkpointed atomically), so every historical row
-    // skips as an already-checkpointed duplicate. From the first save onward
-    // the cursor is durable and replay stays slice-bounded forever.
-    if (typeof state.ledgerCursor !== 'number' || !Number.isFinite(state.ledgerCursor) || state.ledgerCursor < 0) {
-      state.ledgerCursor = 0;
+    // R4 §2/R5 §2: the ledger cursor is likewise newer than the baseline. A
+    // missing cursor normalizes to -1 — the LEGACY sentinel: full rescan
+    // with the dedup map as the skip authority (pre-cursor semantics). That
+    // one-time legacy rescan is exact: every pre-R4 checkpoint's dedup map
+    // still retains all of its ledger's event IDs (the ledger is far below
+    // PROCESSED_EVENT_CAP and map/ledger are checkpointed atomically), so
+    // every historical row — including checkpointed duplicate-marker rows —
+    // stays silent. Post-R4 checkpoints always carry a cursor >= 0 (fresh
+    // states start at 0 with an empty map; every save advances it), and
+    // replay inside their cursor-bounded window treats each row as
+    // unreflected (R5 §2). The sentinel is transient: the first recovery or
+    // tick-end save persists the consumed boundary and it never reaches
+    // disk as -1.
+    if (typeof state.ledgerCursor !== 'number' || !Number.isFinite(state.ledgerCursor)) {
+      state.ledgerCursor = -1;
     }
   } catch (e) {
     const diag = `${STATE_PATH}.invalid-${Date.now()}`;
@@ -336,13 +350,18 @@ export async function tickOnce(handle: PaperStrategyHandle, io: TickIo, now: num
   // 1. Recovery: checkpoint + durable-ledger replay (append-first protocol).
   // R4 §2: recoverFromLedger replays only rows beyond state.ledgerCursor;
   // every parsed row the checkpoint did not yet reflect is replayed here.
+  // R5 §2: persist whenever the recovery CONSUMED uncheckpointed rows —
+  // including duplicate-only/no-accounting-mutation tails whose counters
+  // were rebuilt — BEFORE proceeding to a scan that may fail, so consumed
+  // rows (cursor + rebuilt totals) can never be replayed a second time.
   const state = io.loadState() ?? createPaperOpsState();
   const ledger = io.readLedger();
+  const cursorAtLoad = typeof state.ledgerCursor === 'number' && Number.isFinite(state.ledgerCursor) ? Math.max(state.ledgerCursor, 0) : 0;
   const rec = recoverFromLedger(state, ledger);
-  if (rec.applied > 0) {
-    io.log(`[paper-ops] recovery: replayed ${rec.applied} durable event(s) into the checkpoint (${rec.replayedOpens} open, ${rec.replayedCloses} close); skipped ${rec.skippedDuplicates} already-checkpointed`);
-    // The replayed rows are now reflected in this checkpoint — record the
-    // boundary BEFORE saving so the cursor advances atomically with them.
+  if (rec.applied > 0 || ledger.length !== cursorAtLoad) {
+    io.log(`[paper-ops] recovery: consumed ${ledger.length - cursorAtLoad} uncheckpointed ledger row(s) (applied ${rec.applied}, ${rec.replayedOpens} open, ${rec.replayedCloses} close; ${rec.skippedDuplicates} duplicate-observation rows)`);
+    // Every consumed row is now reflected in this checkpoint — record the
+    // boundary BEFORE saving so the cursor advances atomically with it.
     state.ledgerCursor = ledger.length;
     io.saveState(state); // close the persistence gap before any new work
   }

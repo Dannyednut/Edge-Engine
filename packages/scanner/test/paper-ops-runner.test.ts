@@ -330,6 +330,45 @@ describe('R1 §3 — crash-consistent persistence protocol (crash injection at e
     expect(io3.state?.accounting.fundingPnl).toBe(pnlBefore);
     expect(io3.state?.ledgerCursor).toBe(io3.ledger.length);
   });
+
+  it('R5 §2 — a duplicate-only tail lost to a failed save is rebuilt exactly once on restart; a failed scan cannot re-replay it', async () => {
+    // Tick 1: the fill — open event appended and checkpointed (cursor=1).
+    const io1 = memIoWithTestFills();
+    await tickOnce(fillableHandle(), io1, NOW);
+    expect(io1.state?.totals).toMatchObject({ signals: 1, fills: 1, duplicates: 0 });
+    // Tick 2: the SAME signal → duplicate-marker row appended (same eventId,
+    // later ts); the checkpoint save CRASHES — the observation is durable in
+    // the ledger but lost from the checkpoint.
+    const io2 = memIoWithTestFills();
+    io2.state = io1.state;
+    io2.ledger = io1.ledger;
+    io2.failSave = true;
+    const r2 = await tickOnce(fillableHandle(), io2, NOW + 1000);
+    expect(r2.ok).toBe(false);
+    expect(io2.ledger.length).toBe(2);
+    expect(io2.ledger[1].reason).toContain('duplicate_signal');
+    expect(io2.state!.totals).toMatchObject({ signals: 1, fills: 1, duplicates: 0 });
+    // Restart tick 3: recovery rebuilds the duplicate counters and advances
+    // the cursor BEFORE the scan — make the scan FAIL to prove the
+    // persistence point (the recovered state survives the failed tick).
+    const io3 = memIoWithTestFills();
+    io3.state = io2.state;
+    io3.ledger = io2.ledger;
+    const r3 = await tickOnce(memHandle(async () => { throw new Error('injected scan failure'); }), io3, NOW + 2000);
+    expect(r3.ok).toBe(false);
+    expect(io3.state!.totals).toEqual({ signals: 2, fills: 1, unfilled: 0, rejected: 0, duplicates: 1, fundingClosed: 0 });
+    expect(io3.state!.ledgerCursor).toBe(2);
+    expect(io3.savedSnapshots).toBe(1); // exactly the recovery save
+    // Restart tick 4 (healthy, empty scan): the tail is consumed — nothing
+    // re-replays; totals equal the uninterrupted run and stay there.
+    const io4 = memIoWithTestFills();
+    io4.state = io3.state;
+    io4.ledger = io3.ledger;
+    const r4 = await tickOnce(memHandle(async () => []), io4, NOW + 3000);
+    expect(r4.ok).toBe(true);
+    expect(io4.state!.totals).toEqual({ signals: 2, fills: 1, unfilled: 0, rejected: 0, duplicates: 1, fundingClosed: 0 });
+    expect(io4.state!.ledgerCursor).toBe(2);
+  });
 });
 
 describe('R2 fill posture at the tick level', () => {

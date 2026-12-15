@@ -1183,7 +1183,12 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
           exit.isMature === canonical.isMature &&
           exit.closeReason === canonical.closeReason &&
           typeof exit.holdHours === 'number' && Number.isFinite(exit.holdHours) &&
-          Math.abs(exit.holdHours - canonical.holdHours) <= 1e-9;
+          Math.abs(exit.holdHours - canonical.holdHours) <= 1e-9 &&
+          // R5 §1: the close record is COMPLETE — the event's top-level
+          // reason must agree with the canonical close reason too, so a row
+          // that keeps the canonical ID/ts/exitRef but carries a different
+          // top-level reason is not the canonical close.
+          ev.reason === canonical.closeReason;
         if (exact) {
           state.processedEventIds[ev.eventId] = ev.ts;
           return { applied: true };
@@ -1210,30 +1215,44 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
     // The single-position close keeps every such position OPEN — the live
     // close loop then emits a durable close event for it.
     const r = closeFundingPosition(state.accounting, positionId, ev.ts);
-    // Reconcile THIS event's own P&L and metadata — fail-closed.
-    const recorded = ev.exitRef?.pnlUsd;
-    if (typeof recorded !== 'number' || !Number.isFinite(recorded) || Math.abs(r.pnl - recorded) > 1e-9) {
-      throw new Error(`recovery: replayed close P&L mismatch for ${positionId}: recomputed ${r.pnl} vs recorded ${recorded} (fail-closed)`);
+    // Reconcile THIS event's own P&L and metadata — fail-closed. R5 §1: the
+    // COMPLETE close record is enforced at the point it is first created:
+    // maturity and close reason must be PRESENT and match the recomputed
+    // values, the top-level reason must agree with the exit metadata, and
+    // hold hours are DERIVED from the open position and the close timestamp
+    // and validated against the supplied value (a numeric-but-wrong hold
+    // time can no longer be copied into the new canonical record).
+    const exit = ev.exitRef;
+    if (!exit || typeof exit.pnlUsd !== 'number' || !Number.isFinite(exit.pnlUsd) || Math.abs(r.pnl - exit.pnlUsd) > 1e-9) {
+      throw new Error(`recovery: replayed close P&L mismatch for ${positionId}: recomputed ${r.pnl} vs recorded ${exit?.pnlUsd} (fail-closed)`);
     }
-    if (ev.exitRef?.isMature !== undefined && ev.exitRef.isMature !== r.isMature) {
-      throw new Error(`recovery: replayed close maturity mismatch for ${positionId}: recomputed ${r.isMature} vs recorded ${ev.exitRef.isMature} (fail-closed)`);
+    if (typeof exit.isMature !== 'boolean' || exit.isMature !== r.isMature) {
+      throw new Error(`recovery: replayed close maturity mismatch for ${positionId}: recomputed ${r.isMature} vs recorded ${exit.isMature} (fail-closed)`);
     }
-    if (ev.exitRef?.closeReason !== undefined && ev.exitRef.closeReason !== r.closeReason) {
-      throw new Error(`recovery: replayed close-reason mismatch for ${positionId}: recomputed ${r.closeReason} vs recorded ${ev.exitRef.closeReason} (fail-closed)`);
+    if (typeof exit.closeReason !== 'string' || exit.closeReason !== r.closeReason) {
+      throw new Error(`recovery: replayed close-reason mismatch for ${positionId}: recomputed ${r.closeReason} vs recorded ${exit.closeReason} (fail-closed)`);
+    }
+    if (ev.reason !== exit.closeReason) {
+      throw new Error(`recovery: replayed close reason disagreement for ${positionId}: top-level reason ${String(ev.reason)} vs exitRef closeReason ${exit.closeReason} (fail-closed)`);
+    }
+    const derivedHoldHours = (ev.ts - open.openedAt) / 3_600_000;
+    if (typeof exit.holdHours !== 'number' || !Number.isFinite(exit.holdHours) || Math.abs(exit.holdHours - derivedHoldHours) > 1e-9) {
+      throw new Error(`recovery: replayed close hold-hours mismatch for ${positionId}: derived ${derivedHoldHours} vs recorded ${exit.holdHours} (fail-closed)`);
     }
     validateState(r.state);
     state.accounting = r.state;
-    // R4 §1/§2: durably record THIS close as the position's canonical one
-    // (event ID + ts + the realized exit actually computed here) and rebuild
-    // the fundingClosed total — both exactly once, atomically with the
-    // accounting this close just mutated.
+    // R4 §1/R5 §1: durably record THIS close as the position's canonical one
+    // (event ID + ts + the full realized exit actually computed and
+    // validated here — hold hours derived, not copied) and rebuild the
+    // fundingClosed total — exactly once, atomically with the accounting
+    // this close just mutated.
     state.closedCloses[positionId] = {
       eventId: ev.eventId,
       ts: ev.ts,
       pnlUsd: r.pnl,
       isMature: r.isMature,
       closeReason: r.closeReason,
-      holdHours: typeof ev.exitRef?.holdHours === 'number' ? ev.exitRef.holdHours : (ev.ts - open.openedAt) / 3_600_000,
+      holdHours: derivedHoldHours,
     };
     state.totals.fundingClosed++;
     state.processedEventIds[ev.eventId] = ev.ts;
@@ -1279,7 +1298,10 @@ export function applyPaperEventToState(state: PaperOpsState, ev: PaperDecisionEv
 export function recoverFromLedger(state: PaperOpsState, events: PaperDecisionEvent[]): RecoveryReport {
   const report: RecoveryReport = { applied: 0, skippedDuplicates: 0, replayedOpens: 0, replayedCloses: 0, tornLines: 0 };
   // R4 §2: the durable retention boundary — replay starts at the cursor
-  // (clamped into range for robustness against a stale/legacy value).
+  // (clamped into range for robustness against a stale value). A NEGATIVE
+  // cursor marks a pre-cursor (legacy) checkpoint: full rescan, and the
+  // dedup map remains the authority for skip semantics (see below).
+  const legacyScan = (state.ledgerCursor ?? 0) < 0;
   const start = Math.min(Math.max(state.ledgerCursor ?? 0, 0), events.length);
   // R3 §2: IDs present BEFORE this pass are already reflected in the
   // checkpoint's totals; IDs first seen during this pass that skip later
@@ -1292,7 +1314,20 @@ export function recoverFromLedger(state: PaperOpsState, events: PaperDecisionEve
     }
     if (state.processedEventIds[ev.eventId] !== undefined) {
       report.skippedDuplicates++;
-      if (!preExisting.has(ev.eventId)) {
+      // R5 §2: within a cursor-bounded window EVERY row is beyond the
+      // checkpoint's ledgerCursor — the checkpoint does not reflect it — so
+      // a duplicate-marker row is a distinct observation the original run
+      // counted (signals + duplicates) EVEN when its deterministic ID
+      // refers to a signal processed before this pass; the pre-pass ID
+      // snapshot must not suppress its counters. (The duplicate ingest path
+      // never touches the dedup map, so the map cannot distinguish the
+      // checkpointed original from a newly appended duplicate observation —
+      // the cursor does.) Only the legacy full rescan (pre-cursor
+      // checkpoint, cursor < 0) still trusts the map: there, pre-existing
+      // IDs ARE reflected rows and stay silent — their counts are already
+      // in the checkpoint's totals.
+      const isDuplicateMarker = typeof ev.reason === 'string' && ev.reason.includes('duplicate_signal');
+      if (legacyScan ? !preExisting.has(ev.eventId) : (isDuplicateMarker || !preExisting.has(ev.eventId))) {
         state.totals.signals++;
         state.totals.duplicates++;
       }

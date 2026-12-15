@@ -238,23 +238,33 @@ simultaneously mature positions and only the first close line in the
 ledger). A torn trailing ledger line (crash mid-append) is skipped; its
 signal re-ingests naturally and re-appends a complete event.
 
-Recovery-integrity rules (R3, hardened in R4):
+Recovery-integrity rules (R3, hardened in R4 and R5):
 
-- **Absent-position closes fail closed (R3 §1, R4 §1).** A not-yet-processed
-  close event whose position is not open is rejected unless it is
-  independently verifiable as already-closed: the state carries a durable
-  `closedCloses` registry (positionId → canonical close record), written by
-  the live close loop and by replay and checkpointed atomically with the
-  accounting. The record identifies the SPECIFIC close that was durably
-  applied — its deterministic event ID, its decision ts and its full
-  realized exit (P&L, maturity flag, close reason, hold hours). A registry
-  hit authorizes ONLY the exact canonical event (e.g. its dedup ID later
-  evicted by the retention cap) → idempotent skip (marked processed, no
-  mutation, no totals change); a different event ID, an altered timestamp or
-  an altered P&L/reason for the same positionId FAILS CLOSED, unprocessed
-  and mutation-free; no record at all → forged, malformed, or inconsistent
-  data → abort WITHOUT marking the event processed (regressions cover the
-  forged-P&L absent position and all four foreign-close variants).
+- **Absent-position closes fail closed (R3 §1, R4 §1, R5 §1).** A
+  not-yet-processed close event whose position is not open is rejected
+  unless it is independently verifiable as already-closed: the state carries
+  a durable `closedCloses` registry (positionId → canonical close record),
+  written by the live close loop and by replay and checkpointed atomically
+  with the accounting. The record identifies the SPECIFIC close that was
+  durably applied — its deterministic event ID, its decision ts and its
+  full realized exit (P&L, maturity flag, close reason, hold hours). A
+  registry hit authorizes ONLY the exact canonical event (e.g. its dedup ID
+  later evicted by the retention cap) → idempotent skip (marked processed,
+  no mutation, no totals change); a different event ID, an altered
+  timestamp, an altered P&L/exit metadata or an altered top-level `reason`
+  (which must equal the canonical close reason) for the same positionId
+  FAILS CLOSED, unprocessed and mutation-free; no record at all → forged,
+  malformed, or inconsistent data → abort WITHOUT marking the event
+  processed (regressions cover the forged-P&L absent position, the
+  reason-only alteration, and all four foreign-close variants).
+- **The close record is created complete (R5 §1).** An open-position close
+  replay reconciles the COMPLETE exit metadata before the canonical record
+  is written: maturity and close reason must be present and match the
+  recomputed values, the top-level `reason` must agree with
+  `exitRef.closeReason`, and hold hours are derived from the open position
+  and the close timestamp (`(ts − openedAt)/3.6e6`) and validated against
+  the supplied value — a missing field or a numeric-but-wrong hold time
+  fails closed with the position still open and the record unwritten.
 - **Replay is retention-safe via a durable ledger cursor (R4 §2).** The
   dedup map is capped (`PROCESSED_EVENT_CAP`), while the ledger is
   append-only — replaying the whole file against a bounded map would
@@ -271,21 +281,39 @@ Recovery-integrity rules (R3, hardened in R4):
   row set — open/close lifecycle plus a signal-only row — change nothing;
   the crash window replays exactly the rows beyond the cursor; parity with
   the uninterrupted run holds). The one-time legacy fallback (pre-R4
-  checkpoint without a cursor) normalizes the cursor to 0 — a full rescan
-  that is exact because every pre-R4 checkpoint's dedup map still retains
-  all of its ledger's IDs (the ledger is far below the cap and map/ledger
-  are checkpointed atomically).
-- **Operational totals are rebuilt by replay (R3 §2).** Each applied event
-  increments exactly the totals the uninterrupted run incremented:
-  `funding_open` → `signals` + `fills`; `funding_close` → `fundingClosed`;
-  `signal_only` → `signals` + its outcome bucket (`rejected`, or
-  `duplicates` for duplicate-marker reasons, else `unfilled`). A duplicate
-  line inside the same ledger (same event ID as an earlier line — the
-  original run's duplicate ingest) rebuilds `signals` + `duplicates` via the
-  skip path; IDs already checkpointed before the pass stay silent (their
-  counts are in the checkpoint's totals). A fully recovered state's totals
-  are equal to the uninterrupted run's (parity-tested across every total),
-  and a second replay is a no-op.
+  checkpoint without a cursor) normalizes the cursor to the -1 sentinel — a
+  full rescan in which the dedup map remains the skip authority: exact
+  because every pre-R4 checkpoint's dedup map still retains all of its
+  ledger's IDs (the ledger is far below the cap and map/ledger are
+  checkpointed atomically), so checkpointed duplicate rows stay silent too.
+- **Duplicate observations in the uncheckpointed tail are rebuilt (R5 §2).**
+  Inside a cursor-bounded window every row is unreflected by definition, so
+  a duplicate-marker row (same deterministic ID as an earlier signal, later
+  ts, `duplicate_signal` reason) rebuilds `signals` + `duplicates` EVEN when
+  its ID already existed before the replay pass — the duplicate ingest path
+  never touches the dedup map, so the pre-pass ID snapshot cannot
+  distinguish the checkpointed original from a newly appended duplicate
+  observation; only the cursor can, and the cursor says the row is new.
+  `tickOnce()` persists the rebuilt totals and the advanced cursor for ALL
+  consumed tail rows (including duplicate-only/no-accounting-mutation
+  recovery) BEFORE proceeding to a scan that may fail, so a failed scan can
+  never cause a second rebuild (regressions: bridge-level tail rebuild with
+  a pre-existing ID and legacy-silence parity; runner-level crash chain —
+  duplicate tail appended, save crashes, restart rebuilds exactly once and
+  survives a following failed scan, totals equal the uninterrupted run).
+- **Operational totals are rebuilt by replay (R3 §2, refined R5 §2).** Each
+  applied event increments exactly the totals the uninterrupted run
+  incremented: `funding_open` → `signals` + `fills`; `funding_close` →
+  `fundingClosed`; `signal_only` → `signals` + its outcome bucket
+  (`rejected`, or `duplicates` for duplicate-marker reasons, else
+  `unfilled`). Within the replayed window, duplicate-marker rows rebuild
+  `signals` + `duplicates` via the skip path regardless of whether their ID
+  pre-existed the pass; a second replay after the consumed boundary has
+  been persisted is a no-op (the runner saves rebuilt totals + cursor
+  atomically), and the legacy full rescan keeps pre-existing IDs silent
+  (their counts are in the checkpoint's totals). A fully recovered state's
+  totals are equal to the uninterrupted run's (parity-tested across every
+  total).
 
 ## 8. Runbook
 
